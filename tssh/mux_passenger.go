@@ -62,31 +62,31 @@ type muxNewSessionRequest struct {
 func parseMuxNewSessionRequest(body []byte) (*muxNewSessionRequest, error) {
 	req := &muxNewSessionRequest{}
 	if _, ok := muxReadString(&body); !ok { // reserved
-		return nil, fmt.Errorf("missing reserved field")
+		return nil, errors.New("missing reserved field")
 	}
 	var flags [4]uint32
 	for i := range flags {
 		v, ok := muxReadUint32(&body)
 		if !ok {
-			return nil, fmt.Errorf("missing session flags")
+			return nil, errors.New("missing session flags")
 		}
 		flags[i] = v
 	}
 	req.wantTTY, req.wantX11, req.wantAgent, req.subsystem = flags[0] != 0, flags[1] != 0, flags[2] != 0, flags[3] != 0
 	var ok bool
 	if req.escapeChar, ok = muxReadUint32(&body); !ok {
-		return nil, fmt.Errorf("missing escape char")
+		return nil, errors.New("missing escape char")
 	}
 	if req.term, ok = muxReadString(&body); !ok {
-		return nil, fmt.Errorf("missing terminal type")
+		return nil, errors.New("missing terminal type")
 	}
 	if req.command, ok = muxReadString(&body); !ok {
-		return nil, fmt.Errorf("missing command")
+		return nil, errors.New("missing command")
 	}
 	for len(body) > 0 {
 		env, ok := muxReadString(&body)
 		if !ok {
-			return nil, fmt.Errorf("invalid environment string")
+			return nil, errors.New("invalid environment string")
 		}
 		req.envs = append(req.envs, env)
 	}
@@ -641,19 +641,19 @@ func parseMuxForwardRequest(body []byte) (*muxForwardRequest, error) {
 	req := &muxForwardRequest{}
 	var ok bool
 	if req.ftype, ok = muxReadUint32(&body); !ok {
-		return nil, fmt.Errorf("missing forwarding type")
+		return nil, errors.New("missing forwarding type")
 	}
 	if req.listenHost, ok = muxReadString(&body); !ok {
-		return nil, fmt.Errorf("missing listen host")
+		return nil, errors.New("missing listen host")
 	}
 	if req.listenPort, ok = muxReadUint32(&body); !ok {
-		return nil, fmt.Errorf("missing listen port")
+		return nil, errors.New("missing listen port")
 	}
 	if req.connectHost, ok = muxReadString(&body); !ok {
-		return nil, fmt.Errorf("missing connect host")
+		return nil, errors.New("missing connect host")
 	}
 	if req.connectPort, ok = muxReadUint32(&body); !ok {
-		return nil, fmt.Errorf("missing connect port")
+		return nil, errors.New("missing connect port")
 	}
 	return req, nil
 }

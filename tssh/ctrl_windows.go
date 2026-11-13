@@ -25,7 +25,7 @@ SOFTWARE.
 package tssh
 
 import (
-	"fmt"
+	"errors"
 	"strings"
 )
 
@@ -39,7 +39,7 @@ func execControlCmd(_ *sshArgs, _ string) int {
 type muxMaster struct{}
 
 func startMuxMaster(_ *sshParam, _ SshClient, _ string) (*muxMaster, error) {
-	return nil, fmt.Errorf("ControlMaster is not supported on Windows")
+	return nil, errors.New("ControlMaster is not supported on Windows")
 }
 
 func waitMuxMasterClients(_ *sshConnection) {}
@@ -53,7 +53,7 @@ func runAsMuxPassenger(_ *sshParam) (int, bool) { return 0, false }
 func isMuxPersistMaster() bool { return false }
 
 func runMuxPersistMaster(_ *sshParam) (int, error) {
-	return kExitCodeToolsError, fmt.Errorf("ControlPersist is not supported on Windows")
+	return kExitCodeToolsError, errors.New("ControlPersist is not supported on Windows")
 }
 
 func startMuxPersistMaster(_ *sshParam) (int, bool) { return 0, false }

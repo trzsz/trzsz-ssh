@@ -27,6 +27,7 @@ SOFTWARE.
 package tssh
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -67,5 +68,5 @@ func muxRecvFd(conn *net.UnixConn, name string) (*os.File, error) {
 		}
 		return os.NewFile(uintptr(fds[0]), name), nil
 	}
-	return nil, fmt.Errorf("no fd received")
+	return nil, errors.New("no fd received")
 }

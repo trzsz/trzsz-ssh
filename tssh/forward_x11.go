@@ -140,7 +140,7 @@ func getX11Forwarder(param *sshParam, client SshClient) (*x11Forwarder, error) {
 func newX11Forwarder(args *sshArgs) (*x11Forwarder, error) {
 	display := os.Getenv("DISPLAY")
 	if display == "" {
-		return nil, fmt.Errorf("X11 forwarding is not working due to environment variable DISPLAY is not set")
+		return nil, errors.New("X11 forwarding is not working due to environment variable DISPLAY is not set")
 	}
 	hostname, displayNumber, screenNumber, err := resolveDisplayEnv(display)
 	if err != nil {

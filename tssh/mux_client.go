@@ -57,7 +57,7 @@ func dialMuxMaster(socket string, timeout time.Duration) (*muxClient, error) {
 	unixConn, ok := conn.(*net.UnixConn)
 	if !ok {
 		_ = conn.Close()
-		return nil, fmt.Errorf("control socket is not a unix socket")
+		return nil, errors.New("control socket is not a unix socket")
 	}
 	c := &muxClient{conn: unixConn}
 	_ = conn.SetDeadline(time.Now().Add(kMuxHandshakeTimeout))
@@ -92,7 +92,7 @@ func (c *muxClient) hello() error {
 	}
 	version, ok := muxReadUint32(&body)
 	if !ok {
-		return fmt.Errorf("mux hello missing protocol version")
+		return errors.New("mux hello missing protocol version")
 	}
 	if version != kMuxProtocolVersion {
 		return fmt.Errorf("unsupported mux protocol version %d", version)
@@ -129,7 +129,7 @@ func (c *muxClient) readReply(rid uint32) (uint32, []byte, error) {
 	}
 	gotRid, ok := muxReadUint32(&body)
 	if !ok || gotRid != rid {
-		return 0, nil, fmt.Errorf("unexpected request id in mux reply")
+		return 0, nil, errors.New("unexpected request id in mux reply")
 	}
 	return replyType, body, nil
 }

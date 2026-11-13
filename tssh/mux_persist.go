@@ -176,7 +176,7 @@ func runMuxPersistMaster(param *sshParam) (int, error) {
 	notify := os.NewFile(3, "mux-persist")
 	_ = os.Unsetenv(kMuxPersistEnv)
 	if notify == nil {
-		return kExitCodeToolsError, fmt.Errorf("control master started without notify pipe")
+		return kExitCodeToolsError, errors.New("control master started without notify pipe")
 	}
 	defer func() { _ = notify.Close() }()
 	// processes started during the login, e.g. a ProxyCommand, must not inherit the pipe
@@ -199,7 +199,7 @@ func runMuxPersistMaster(param *sshParam) (int, error) {
 
 	m := findMuxMaster(param.muxMasterPath)
 	if m == nil {
-		return kExitCodeLoginFailed, fmt.Errorf("control master is not listening")
+		return kExitCodeLoginFailed, errors.New("control master is not listening")
 	}
 
 	sshPortForward(sshConn)
