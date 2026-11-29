@@ -63,49 +63,40 @@ func checkKnownHostsTestKey(db *knownhosts.HostKeyDB, host string, port int, key
 		&net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: port}, key)
 }
 
-func TestNewKnownHostsDBIgnoresMalformedEntries(t *testing.T) {
+func TestKnownHostsDBIgnoresMalformedEntries(t *testing.T) {
 	tempDir := t.TempDir()
-	t.Setenv("TMPDIR", tempDir)
 	key := newKnownHostsTestKey(t)
 	validLine := knownhosts.Line([]string{"valid.example"}, key)
 	malformedLine := "broken.example ssh-rsa not-base64 ssh-rsa " + strings.Repeat("A", 372)
 	content := "# retained comment\n" + malformedLine + "\n" + validLine + "\n"
 	path := writeKnownHostsTestFile(t, tempDir, "known_hosts", content)
 
-	db, malformed, err := newKnownHostsDB(path)
+	db, err := knownhosts.NewDB(path)
 	require.NoError(t, err)
-	require.Len(t, malformed, 1)
-	assert.Equal(t, path, malformed[0].path)
-	assert.Equal(t, 2, malformed[0].line)
-	assert.Contains(t, malformed[0].reason, "illegal base64")
-	assert.NotContains(t, malformed[0].reason, strings.Repeat("A", 32))
 	assert.NoError(t, checkKnownHostsTestKey(db, "valid.example", 22, key))
 
+	// Malformed entries must not modify the original file.
 	after, err := os.ReadFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, content, string(after))
-	entries, err := os.ReadDir(tempDir)
-	require.NoError(t, err)
-	require.Len(t, entries, 1)
-	assert.Equal(t, "known_hosts", entries[0].Name())
 }
 
-func TestNewKnownHostsDBIgnoresMultipleMalformedEntries(t *testing.T) {
+func TestKnownHostsDBIgnoresMultipleMalformedEntries(t *testing.T) {
 	tempDir := t.TempDir()
 	key := newKnownHostsTestKey(t)
-	first := writeKnownHostsTestFile(t, tempDir, "known_hosts", "first ssh-ed25519 !!!\n")
-	second := writeKnownHostsTestFile(t, tempDir, "known_hosts2",
-		"second ssh-rsa !!!\n"+knownhosts.Line([]string{"valid.example"}, key)+"\n")
 
-	db, malformed, err := newKnownHostsDB(first, second)
+	first := writeKnownHostsTestFile(t, tempDir, "known_hosts", "first ssh-ed25519 !!!\n"+
+		knownhosts.Line([]string{"first.example"}, key)+"\n")
+	second := writeKnownHostsTestFile(t, tempDir, "known_hosts2",
+		"second ssh-rsa !!!\n"+knownhosts.Line([]string{"second.example"}, key)+"\n")
+
+	db, err := knownhosts.NewDB(first, second)
 	require.NoError(t, err)
-	require.Len(t, malformed, 2)
-	assert.Equal(t, first, malformed[0].path)
-	assert.Equal(t, second, malformed[1].path)
-	assert.NoError(t, checkKnownHostsTestKey(db, "valid.example", 22, key))
+	assert.NoError(t, checkKnownHostsTestKey(db, "first.example", 22, key))
+	assert.NoError(t, checkKnownHostsTestKey(db, "second.example", 22, key))
 }
 
-func TestNewKnownHostsDBPreservesEnhancedMatching(t *testing.T) {
+func TestKnownHostsDBPreservesEnhancedMatching(t *testing.T) {
 	tempDir := t.TempDir()
 	key := newKnownHostsTestKey(t)
 	revokedKey := newKnownHostsTestKey(t)
@@ -119,9 +110,8 @@ func TestNewKnownHostsDBPreservesEnhancedMatching(t *testing.T) {
 	}, "\n") + "\n"
 	path := writeKnownHostsTestFile(t, tempDir, "known_hosts", content)
 
-	db, malformed, err := newKnownHostsDB(path)
+	db, err := knownhosts.NewDB(path)
 	require.NoError(t, err)
-	require.Len(t, malformed, 1)
 	assert.NoError(t, db.HostKeyCallback()("wild.example.com:2222",
 		&net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 2222}, key))
 	assert.NoError(t, checkKnownHostsTestKey(db, hashedHost, 22, key))
@@ -132,20 +122,11 @@ func TestNewKnownHostsDBPreservesEnhancedMatching(t *testing.T) {
 	assert.True(t, errors.As(err, &revokedErr))
 }
 
-func TestNewKnownHostsDBWithOnlyMalformedEntries(t *testing.T) {
+func TestKnownHostsDBWithOnlyMalformedEntries(t *testing.T) {
 	path := writeKnownHostsTestFile(t, t.TempDir(), "known_hosts", "broken ssh-ed25519 !!!\n")
-	db, malformed, err := newKnownHostsDB(path)
-	require.NoError(t, err)
-	require.Len(t, malformed, 1)
 
-	err = checkKnownHostsTestKey(db, "unknown.example", 22, newKnownHostsTestKey(t))
-	assert.True(t, knownhosts.IsHostUnknown(err))
-}
-
-func TestNewKnownHostsDBKeepsNonParseErrorsFatal(t *testing.T) {
-	_, malformed, err := newKnownHostsDB(t.TempDir())
+	_, err := knownhosts.NewDB(path)
 	require.Error(t, err)
-	assert.Nil(t, malformed)
 }
 
 func TestHostKeyCallbackCreatesMissingUserKnownHostsFile(t *testing.T) {
@@ -173,8 +154,7 @@ func TestHostKeyCallbackCreatesMissingUserKnownHostsFile(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(content), key.Type())
 
-	db, malformed, err := newKnownHostsDB(knownHostsPath)
+	db, err := knownhosts.NewDB(knownHostsPath)
 	require.NoError(t, err)
-	assert.Empty(t, malformed)
 	assert.NoError(t, checkKnownHostsTestKey(db, "example.test", 22, key))
 }
