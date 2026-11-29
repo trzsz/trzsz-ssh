@@ -144,7 +144,7 @@ func (c *sshUdpClient) udpKeepAlive() {
 }
 
 func (c *sshUdpClient) getConnLostStatus() string {
-	return fmt.Sprintf("Oops, looks like the connection to the server was lost, trying to reconnect for %s/%s.",
+	return fmt.Sprintf("Oops, looks like the connection to the server was lost. Trying to reconnect... (%s/%s)",
 		formatSshTime(uint32(time.Since(time.UnixMilli(c.GetLastActiveTime()))/time.Second)),
 		formatSshTime(uint32(c.aliveTimeout/time.Second)))
 }
