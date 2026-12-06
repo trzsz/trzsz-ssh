@@ -416,7 +416,7 @@ trzsz-ssh ( tssh ) with [tsshd](https://github.com/trzsz/tsshd) also supports in
     DragFileUploadCommand rz
   ```
 
-- Not only the server, but also the local computer needs to install `lrzsz`. For Windows, you can download from [lrzsz-win32](https://github.com/trzsz/lrzsz-win32/releases), unzip and add to `PATH` environment, or install it as follows:
+- Not only the server, but also the local computer needs to install `lrzsz`. For Windows, you can download from [trzsz/lrzsz](https://github.com/trzsz/lrzsz/releases), unzip and add to `PATH` environment, or install it as follows:
 
   ```
   scoop install lrzsz / choco install lrzsz / winget install lrzsz
@@ -429,7 +429,7 @@ trzsz-ssh ( tssh ) with [tsshd](https://github.com/trzsz/tsshd) also supports in
 - You can use the `--upload-file` argument to specify file to upload directly in the command line, and `cd` to the save path and specify the `rz` command with arguments after the server, such as:
 
   ```sh
-  tssh --upload-file /path/to/file1 --upload-file /path/to/file2 xxx_server 'cd /tmp/ && rz -yeb'
+  tssh --zmodem --upload-file /path/to/file1 --upload-file /path/to/file2 xxx_server 'cd /tmp/ && rz -yeb'
   ```
 
 - You can use `sz` in the command line to directly download files to your local computer. You can also use the `--download-path` argument to specify the path for local saving, such as:
@@ -777,65 +777,115 @@ trzsz-ssh ( tssh ) with [tsshd](https://github.com/trzsz/tsshd) also supports in
 
 ### Custom Configuration
 
-- The following custom configurations are supported in `$XDG_CONFIG_HOME/tssh/tssh.conf` ( or `~/.tssh.conf`, `C:\Users\your_name\.tssh.conf` on Windows):
+The following custom configurations are supported in `$XDG_CONFIG_HOME/tssh/tssh.conf` (or `~/.tssh.conf`, `C:\Users\your_name\.tssh.conf` on Windows):
+
+- `ConfigPath`: SSH configuration file. Default: `~/.ssh/config`.
 
   ```
-  # SSH configuration path, the default is ~/.ssh/config
   ConfigPath = ~/.ssh/config
+  ```
 
-  # Extended configuration path, the default is ~/.ssh/password
+- `ExConfigPath`: Extended configuration file. Default: `~/.ssh/password`.
+
+  ```
   ExConfigPath = ~/.ssh/password
+  ```
 
-  # The default path of the file dialog for trz uploading, the default is empty which opening the last path.
+- `DefaultUploadPath`: Initial directory shown in the file dialog when selecting files to upload. Defaults to the last-used directory.
+
+  ```
   DefaultUploadPath = ~/Downloads
+  ```
 
-  # The automatically save path for tsz downloading, the default is empty which poping up a folder dialog.
+- `DefaultDownloadPath`: Automatically save downloaded files to this directory instead of prompting each time. Leave empty to show the destination selection dialog for every incoming transfer.
+
+  ```
   DefaultDownloadPath = ~/Downloads
+  ```
 
-  # The directories allowed for automatic upload (without popping up a file selection dialog). You can configure one or multiple paths separated by spaces. If a path contains spaces, wrap the entire path in single or double quotes. The configured paths must be absolute paths or start with `~/`.
-  # ⚠️ Security Warning: Please use this feature with caution. If you log into a malicious server, the server could stealthily steal all files under the configured directories without your confirmation.
+  > ⚠️ **Security Warning:** Avoid setting `DefaultDownloadPath` globally in `tssh.conf`, as it applies to all servers. If a server is compromised, an attacker could initiate file transfers and have files saved directly to the configured directory without prompting you to choose a destination. Existing files could also be overwritten if the attacker knows their filenames. Downloaded files are not executed automatically, but they could pose a security risk if you accidentally open or run them later.
+  >
+  > Leaving `DefaultDownloadPath` empty preserves the destination selection dialog for every incoming transfer. This gives you a chance to notice unexpected transfers and cancel them before any files are downloaded. If you need a default download path, configure it in your SSH config (such as `~/.ssh/config`) for specific trusted hosts only.
+
+- `AllowedAutoUploadDirs`: Directories allowed for automatic uploads without showing a file selection dialog. You can configure one or multiple paths separated by spaces. Wrap paths containing spaces in single or double quotes. Paths must be absolute or start with `~/`.
+
+  ```
   AllowedAutoUploadDirs = ~/Downloads/ '/Users/username/My Documents/'
+  ```
 
-  # The global drag file upload command, note that the priority configured in ~/.ssh/config is higher.
+  > ⚠️ **Security Warning:** Avoid setting `AllowedAutoUploadDirs` globally in `tssh.conf`, as it applies to all servers. If a server is compromised and the attacker knows or can guess the absolute paths of the configured directories, they could request that the client automatically upload files from those directories without prompting you for confirmation. Configure this option in your SSH config (such as `~/.ssh/config`) for specific trusted hosts only, and limit the allowed directories to those actually needed by each host.
+
+- `DragFileUploadCommand`: Default command used for drag-and-drop file uploads. A per-host setting in SSH config takes precedence over this global setting.
+
+  ```
   DragFileUploadCommand = trz -y
+  ```
 
-  # The trzsz progress bar will gradient from the first color to the second color. Don't include `#`.
+- `ProgressColorPair`: Colors used for the progress bar gradient. Specify two colors without the `#` prefix.
+
+  ```
   ProgressColorPair = B14FFF 00FFA3
+  ```
 
-  # Whether to automatically rename files on name conflicts during Zmodem (rz/sz) transfers.
+- `ZmodemAutoRename`: Whether to automatically rename files when name conflicts occur during Zmodem (`rz`/`sz`) transfers. Valid values: `on`, `true`, `yes`, `1`, `off`, `false`, `no`, and `0`. Default: `no`.
+
+  ```
   ZmodemAutoRename = no
+  ```
 
-  # When searching and selecting servers with tssh, the theme and colors.
+- `PromptThemeLayout` and `PromptThemeColors`: Configure the layout and colors of the host selection prompt.
+
+  ```
   PromptThemeLayout = simple
   PromptThemeColors = {"active_host": "magenta|bold", "inactive_host": "magenta"}
+  ```
 
-  # When searching and selecting servers with tssh, the number of records displayed on each page, the default is 10.
+- `PromptPageSize`: Number of hosts displayed per page in the host selection prompt. Default: `10`.
+
+  ```
   PromptPageSize = 10
+  ```
 
-  # When searching and selecting servers with tssh, default is normal mode similar to vim. Configure to search mode as follows:
+- `PromptDefaultMode`: Default input mode in the host selection prompt. The default is `normal` (similar to Vim's normal mode). Set to `search` to start in search mode.
+
+  ```
   PromptDefaultMode = search
+  ```
 
-  # When searching and selecting servers with tssh, the items displayed in details. The default is as follows:
+- `PromptDetailItems`: Fields displayed in the host selection prompt. The default is:
+
+  ```
   PromptDetailItems = Alias Host Port User GroupLabels IdentityFile ProxyCommand ProxyJump RemoteCommand UdpMode TsshdPath
+  ```
 
-  # When searching and selecting servers with tssh, you can customize the cursor and selected icon:
+- `PromptCursorIcon` and `PromptSelectedIcon`: Customize the cursor and selected-host icons in the host selection prompt.
+
+  ```
   PromptCursorIcon = 🧨
   PromptSelectedIcon = 🍺
+  ```
 
-  # The cursor style of the search input when searching and selecting a server in tssh.
-  # Set to 'pipe' to display a vertical bar (|). The default is a solid block (█):
+- `PromptSearchPointer`: Cursor style in the search input of the host selection prompt. Set to `pipe` to display a vertical bar (`|`). The default is a solid block (`█`).
+
+  ```
   PromptSearchPointer = pipe
+  ```
 
-  # Auto set terminal title after login. It will not be reset after exiting. Please set PROMPT_COMMAND in local shell.
-  # Set this to rtt to display the current connection RTT in the title (e.g. server 12ms).
+- `SetTerminalTitle`: Automatically set the terminal title after login. The title is not reset after exiting. Configure `PROMPT_COMMAND` in your local shell. Set this to `rtt` to include the current connection RTT in the title (e.g. `server 12ms`).
+
+  ```
   SetTerminalTitle = yes
+  ```
 
-  # Use `ssh -G` to evaluate OpenSSH config, including `Match` blocks.
-  # The login prompt evaluates every alias, including commands in `Match exec`.
+- `UseOpenSSHConfig`: Use `ssh -G` to evaluate the OpenSSH configuration, including `Match` blocks. The login prompt evaluates every host alias, including commands in `Match exec`.
+
+  ```
   UseOpenSSHConfig = yes
+  ```
 
-  # Enable fuzzy host selection for partially matched destinations.
-  # This option is enabled by default. When enabled, tssh displays a selection menu for possible matching hosts.
+- `FuzzyHostSelection`: Enable fuzzy matching for partially matched host names. When enabled, tssh displays a selection menu of possible matches. Default: `yes`.
+
+  ```
   FuzzyHostSelection = yes
   ```
 

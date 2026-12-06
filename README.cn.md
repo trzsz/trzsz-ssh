@@ -415,7 +415,7 @@ trzsz-ssh ( tssh ) 与 [tsshd](https://github.com/trzsz/tsshd) 一起，适用�
     DragFileUploadCommand rz
   ```
 
-- 除了服务器，本地电脑也要安装 `lrzsz`，Windows 可以从 [lrzsz-win32](https://github.com/trzsz/lrzsz-win32/releases) 下载，解压并加到 `PATH` 环境变量中，也可以如下安装：
+- 除了服务器，本地电脑也要安装 `lrzsz`，Windows 可以从 [trzsz/lrzsz](https://github.com/trzsz/lrzsz/releases) 下载，解压并加到 `PATH` 环境变量中，也可以如下安装：
 
   ```
   scoop install lrzsz / choco install lrzsz / winget install lrzsz
@@ -428,7 +428,7 @@ trzsz-ssh ( tssh ) 与 [tsshd](https://github.com/trzsz/tsshd) 一起，适用�
 - 可使用 `--upload-file` 参数在命令行中指定文件直接上传，在服务器后面 `cd` 到保存路径再指定 `rz` 命令及参数即可，如：
 
   ```sh
-  tssh --upload-file /path/to/file1 --upload-file /path/to/file2 xxx_server 'cd /tmp/ && rz -yeb'
+  tssh --zmodem --upload-file /path/to/file1 --upload-file /path/to/file2 xxx_server 'cd /tmp/ && rz -yeb'
   ```
 
 - 可在命令行中使用 `sz` 直接下载文件到本地，可一并使用 `--download-path` 参数指定本地保存的路径，如：
@@ -776,64 +776,115 @@ trzsz-ssh ( tssh ) 与 [tsshd](https://github.com/trzsz/tsshd) 一起，适用�
 
 ### 个性配置
 
-- 支持在 `$XDG_CONFIG_HOME/tssh/tssh.conf` ( 或 `~/.tssh.conf`，Windows 是 `C:\Users\your_name\.tssh.conf` ）中进行以下自定义配置：
+支持在 `$XDG_CONFIG_HOME/tssh/tssh.conf`（或 `~/.tssh.conf`，Windows 下为 `C:\Users\your_name\.tssh.conf`）中进行以下自定义配置：
+
+- `ConfigPath`：SSH 配置文件路径，默认为 `~/.ssh/config`。
 
   ```
-  # SSH 配置路径，默认为 ~/.ssh/config
   ConfigPath = ~/.ssh/config
+  ```
 
-  # 扩展配置路径，默认为 ~/.ssh/password
+- `ExConfigPath`：扩展配置文件路径，默认为 `~/.ssh/password`。
+
+  ```
   ExConfigPath = ~/.ssh/password
+  ```
 
-  # trz 上传时，对话框打开的路径，为空时打开上次的路径， 默认为空
+- `DefaultUploadPath`：使用 `trz` 上传文件时，文件选择对话框默认打开的目录。默认为空，即打开上次使用的目录。
+
+  ```
   DefaultUploadPath = ~/Downloads
+  ```
 
-  # tsz 下载时，自动保存的路径，为空时弹出对话框手工选择，默认为空
+- `DefaultDownloadPath`：使用 `tsz` 下载文件时，自动保存文件的目录。默认为空，即每次接收文件时弹出目录选择对话框。
+
+  ```
   DefaultDownloadPath = ~/Downloads
+  ```
 
-  # 配置允许自动上传的目录（无需弹出文件选择框）。你可以配置一个或多个路径，使用空格分隔。如果路径中包含空格，请使用单引号或双引号将整个路径包裹起来。要求配置绝对路径，或者以 `~/` 开头。
-  # ⚠️ 安全风险： 请谨慎配置此功能。如果你登录了恶意的服务器，服务器可能会在不经你确认的情况下，偷偷地将这些配置目录下的所有文件全部偷走。
+  > ⚠️ **安全警告：** 不建议在 `tssh.conf` 中全局配置 `DefaultDownloadPath`，因为该配置对所有服务器生效。如果某台服务器被攻击者控制，攻击者可能主动向你发起文件传输，文件会在无需你选择保存位置的情况下直接写入预设目录。如果攻击者知道已有文件的名称，还可能覆盖原有文件。下载的文件不会自动执行，但如果之后不慎打开或运行，仍可能带来安全风险。
+  >
+  > 将 `DefaultDownloadPath` 留空，可以保留每次接收文件时的目录选择对话框。当服务器发起非预期的文件传输时，你有机会察觉并取消传输，从而阻止文件下载到本地。如果确实需要设置默认下载目录，建议仅在 SSH 配置文件（例如 `~/.ssh/config`）中针对可信服务器单独配置。
+
+- `AllowedAutoUploadDirs`：配置允许自动上传（无需弹出文件选择对话框）的目录。可以配置一个或多个目录，多个目录使用空格分隔。如果路径中包含空格，请使用单引号或双引号将整个路径包裹起来。配置的路径必须是绝对路径，或者以 `~/` 开头。
+
+  ```
   AllowedAutoUploadDirs = ~/Downloads/ '/Users/username/My Documents/'
+  ```
 
-  # 全局的拖拽文件上传命令，注意 ~/.ssh/config 中配置的优先级更高
+  > ⚠️ **安全警告：** 不建议在 `tssh.conf` 中全局配置 `AllowedAutoUploadDirs`，因为该配置对所有服务器生效。如果某台服务器被攻击者控制，并且攻击者知道或能够猜到这些配置目录的绝对路径，就可能在无需你确认的情况下，请求客户端自动上传这些目录中的文件。建议仅在 SSH 配置文件（例如 `~/.ssh/config`）中针对可信服务器单独配置，并且只授权该服务器实际需要访问的目录。
+
+- `DragFileUploadCommand`：全局的拖拽文件上传命令。注意，`~/.ssh/config` 中针对单个服务器的配置优先级更高。
+
+  ```
   DragFileUploadCommand = trz -y
+  ```
 
-  # trzsz 进度条将从第一种颜色渐变到第二种颜色。注意不要带 `#`。
+- `ProgressColorPair`：配置 trzsz 进度条的渐变颜色，分别指定起始颜色和结束颜色。注意不要带 `#`。
+
+  ```
   ProgressColorPair = B14FFF 00FFA3
+  ```
 
-  # 使用 Zmodem（rz/sz）传输文件遇到同名冲突时是否自动重命名文件。
+- `ZmodemAutoRename`：使用 Zmodem（`rz`/`sz`）传输文件时，遇到同名文件是否自动重命名。支持的值为 `on`、`true`、`yes`、`1`、`off`、`false`、`no` 和 `0`，默认为 `no`。
+
+  ```
   ZmodemAutoRename = no
+  ```
 
-  # tssh 搜索和选择服务器时，配置主题风格和自定义颜色
+- `PromptThemeLayout` 和 `PromptThemeColors`：配置 tssh 搜索和选择服务器时的主题风格和颜色。
+
+  ```
   PromptThemeLayout = simple
   PromptThemeColors = {"active_host": "magenta|bold", "inactive_host": "magenta"}
+  ```
 
-  # tssh 搜索和选择服务器时，每页显示的记录数，默认为 10
+- `PromptPageSize`：配置 tssh 搜索和选择服务器时每页显示的主机数量，默认为 `10`。
+
+  ```
   PromptPageSize = 10
+  ```
 
-  # tssh 搜索和选择服务器时，默认是类似 vim 的 normal 模式，想默认进入搜索模式可如下配置：
+- `PromptDefaultMode`：配置 tssh 搜索和选择服务器时的默认输入模式。默认为 `normal`（类似 Vim 的 normal 模式），设置为 `search` 可默认进入搜索模式。
+
+  ```
   PromptDefaultMode = search
+  ```
 
-  # tssh 搜索和选择服务器时，详情中显示的配置列表，默认如下：
+- `PromptDetailItems`：配置 tssh 搜索和选择服务器时，详情中显示的配置项。默认为：
+
+  ```
   PromptDetailItems = Alias Host Port User GroupLabels IdentityFile ProxyCommand ProxyJump RemoteCommand UdpMode TsshdPath
+  ```
 
-  # tssh 搜索和选择服务器时，可以自定义光标和选中的图标：
+- `PromptCursorIcon` 和 `PromptSelectedIcon`：自定义 tssh 搜索和选择服务器时的光标图标和选中图标。
+
+  ```
   PromptCursorIcon = 🧨
   PromptSelectedIcon = 🍺
+  ```
 
-  # tssh 搜索和选择服务器时，搜索输入框的光标样式。配置为 pipe 时显示为竖线（|），默认是实心方块（█）：
+- `PromptSearchPointer`：配置 tssh 搜索和选择服务器时，搜索输入框的光标样式。设置为 `pipe` 时显示竖线（`|`），默认为实心方块（`█`）。
+
+  ```
   PromptSearchPointer = pipe
+  ```
 
-  # 登录后自动设置终端标题，退出后不会重置，你需要参考下文在本地 shell 中设置 PROMPT_COMMAND
-  # 设置为 rtt 时会在标题中显示当前连接 RTT（例如：server 12ms）。
+- `SetTerminalTitle`：登录后自动设置终端标题。退出登录后不会恢复原来的标题，需要参考下文在本地 shell 中配置 `PROMPT_COMMAND`。设置为 `rtt` 时，会在标题中显示当前连接的 RTT（例如：`server 12ms`）。
+
+  ```
   SetTerminalTitle = yes
+  ```
 
-  # 使用 `ssh -G` 解析 OpenSSH 配置，包括 `Match` 规则
-  # 登录界面会为每个别名求值；配置中的 `Match exec` 命令也会随之执行
+- `UseOpenSSHConfig`：使用 `ssh -G` 解析 OpenSSH 配置，包括 `Match` 规则。登录界面会对每个主机别名进行求值，因此配置中的 `Match exec` 命令也会随之执行。
+
+  ```
   UseOpenSSHConfig = yes
+  ```
 
-  # 启用目标主机部分匹配时的模糊选择功能。
-  # 默认情况下此选项开启，当输入的目标主机存在模糊匹配项时，tssh 会显示候选主机选择菜单。
+- `FuzzyHostSelection`：启用目标主机部分匹配时的模糊选择功能。默认开启。当输入的目标主机存在模糊匹配项时，tssh 会显示候选主机选择菜单。
+
+  ```
   FuzzyHostSelection = yes
   ```
 
