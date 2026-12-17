@@ -352,12 +352,13 @@ func removeHostKey(path string, param *sshParam) error {
 			continue
 		}
 
-		hostField := string(fields[0])
-		if strings.HasPrefix(hostField, "@") && len(fields) > 1 {
-			hostField = string(fields[1])
+		// keep @cert-authority and @revoked lines, as ssh-keygen -R does
+		if fields[0][0] == '@' {
+			outputLines = append(outputLines, line)
+			continue
 		}
 
-		if matchKnownHosts(hostField, normalizedTarget) {
+		if matchKnownHosts(string(fields[0]), normalizedTarget) {
 			removedCount++
 			continue
 		}
