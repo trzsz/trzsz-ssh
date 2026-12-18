@@ -158,3 +158,21 @@ func TestHostKeyCallbackCreatesMissingUserKnownHostsFile(t *testing.T) {
 	require.NoError(t, err)
 	assert.NoError(t, checkKnownHostsTestKey(db, "example.test", 22, key))
 }
+
+func TestRemoveHostKeyKeepsMarkerLines(t *testing.T) {
+	key := newKnownHostsTestKey(t)
+	revokedKey := newKnownHostsTestKey(t)
+	kept := []string{
+		"@cert-authority " + knownhosts.Line([]string{"example.test"}, key),
+		"@revoked " + knownhosts.Line([]string{"example.test"}, revokedKey),
+		knownhosts.Line([]string{"other.example"}, key),
+	}
+	content := knownhosts.Line([]string{"example.test"}, key) + "\n" + strings.Join(kept, "\n") + "\n"
+	path := writeKnownHostsTestFile(t, t.TempDir(), "known_hosts", content)
+
+	require.NoError(t, removeHostKey(path, &sshParam{addr: "example.test:22"}))
+
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, strings.Join(kept, "\n")+"\n", string(after))
+}
