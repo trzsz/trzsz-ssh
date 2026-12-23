@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -71,6 +72,13 @@ func getSendEnvs(args *sshArgs) ([]*sshEnv, error) {
 			return nil, fmt.Errorf("compile SendEnv [%s] regexp [%s] failed: %v", env, expr, err)
 		}
 		rule.re = re
+
+		// like OpenSSH, -pattern also clears the names set before it
+		if rule.negate {
+			rules = slices.DeleteFunc(rules, func(r sendEnvRule) bool {
+				return !r.negate && re.MatchString(r.pattern)
+			})
+		}
 		rules = append(rules, rule)
 	}
 
