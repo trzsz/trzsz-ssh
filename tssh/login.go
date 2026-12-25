@@ -32,7 +32,6 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"os/user"
 	"strconv"
 	"strings"
 	"sync"
@@ -183,15 +182,11 @@ func getSshParam(args *sshArgs, proxy bool) (*sshParam, error) {
 		if userName != "" {
 			param.user = userName
 		} else {
-			currentUser, err := user.Current()
+			localUser, err := getLocalUser()
 			if err != nil {
-				return nil, fmt.Errorf("get current user failed: %v", err)
+				return nil, err
 			}
-			userName = currentUser.Username
-			if idx := strings.LastIndexByte(userName, '\\'); idx >= 0 {
-				userName = userName[idx+1:]
-			}
-			param.user = userName
+			param.user = localUser
 		}
 	}
 

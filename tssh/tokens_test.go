@@ -25,6 +25,10 @@ SOFTWARE.
 package tssh
 
 import (
+	"os/user"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -95,8 +99,46 @@ func TestExpandTokens(t *testing.T) {
 	assertControlPath("/A/%C/B", "/A/07f25c03a322b120bcaa54d2dd0a618f2673cb1c/B", "")
 
 	assertControlPath("%j", "", "token [%j] in [%j] is not supported")
-	assertControlPath("p_%h_%d", "", "token [%d] in [p_%h_%d] is not supported yet")
 	assertControlPath("h%", "", "[h%] ends with % is invalid")
+
+	_, err := expandTokens("t_%T", param, "%CdfHhIijKkLlnprTtu")
+	require.NotNil(err)
+	assert.Equal("token [%T] in [t_%T] is not supported yet", err.Error())
+}
+
+func TestLocalUserTokens(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+
+	originalUserHomeDir := userHomeDir
+	defer func() { userHomeDir = originalUserHomeDir }()
+	userHomeDir = filepath.Join("home", "penny")
+
+	currentUser, err := user.Current()
+	require.Nil(err)
+	localUser := currentUser.Username[strings.LastIndexByte(currentUser.Username, '\\')+1:]
+	localUserID := currentUser.Uid
+	if runtime.GOOS == "windows" {
+		localUserID = "1" // the same as OpenSSH for Windows
+	}
+
+	param := &sshParam{
+		args: &sshArgs{Destination: "dest"},
+		host: "127.0.0.1",
+		port: "1337",
+		user: "remote",
+	}
+	assertExpanded := func(original, expanded string) {
+		t.Helper()
+		result, err := expandTokens(original, param, "%CdhijkLlnpru")
+		require.Nil(err)
+		assert.Equal(expanded, result)
+	}
+
+	assertExpanded("%d/.ssh/id_ed25519", userHomeDir+"/.ssh/id_ed25519")
+	assertExpanded("/run/user/%i/ssh-%h", "/run/user/"+localUserID+"/ssh-127.0.0.1")
+	assertExpanded("/tmp/%u-%r@%h:%p", "/tmp/"+localUser+"-remote@127.0.0.1:1337")
+	assertExpanded("%%d%%i%%u", "%d%i%u")
 }
 
 func TestProxyJumpToken(t *testing.T) {
