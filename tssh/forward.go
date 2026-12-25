@@ -108,7 +108,7 @@ func parseBindCfg(str string) (*bindCfg, error) {
 }
 
 func parseForwardCfg(param *sshParam, udp bool, str string) (*forwardCfg, error) {
-	expandedStr, err := expandTokens(str, param, "%CdhijkLlnpru")
+	expandedStr, err := expandTokensAndEnv(str, param, "%CdhijkLlnpru")
 	if err != nil {
 		return nil, fmt.Errorf("expand forwarding config [%s] failed: %v", str, err)
 	}
