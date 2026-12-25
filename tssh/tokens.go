@@ -28,7 +28,9 @@ import (
 	"crypto/sha1"
 	"fmt"
 	"os"
+	"os/user"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -82,6 +84,28 @@ var getHostname = func() string {
 		return ""
 	}
 	return hostname
+}
+
+// getLocalUser returns the name of the local user, without the domain on Windows.
+func getLocalUser() (string, error) {
+	currentUser, err := user.Current()
+	if err != nil {
+		return "", fmt.Errorf("get current user failed: %v", err)
+	}
+	userName := currentUser.Username
+	if idx := strings.LastIndexByte(userName, '\\'); idx >= 0 {
+		userName = userName[idx+1:]
+	}
+	return userName, nil
+}
+
+// getLocalUserID returns the ID of the local user.
+func getLocalUserID() string {
+	if uid := os.Getuid(); uid >= 0 {
+		return strconv.Itoa(uid)
+	}
+	// Windows has no numeric user ID, OpenSSH for Windows always uses 1.
+	return "1"
 }
 
 // supportsTokenJ reports whether the local OpenSSH client supports the %j token.
@@ -219,6 +243,16 @@ func expandTokensInternal(str string, param *sshParam, tokens string, captures m
 				hostname = hostname[:idx]
 			}
 			writeValue(hostname)
+		case 'd':
+			writeValue(userHomeDir)
+		case 'i':
+			writeValue(getLocalUserID())
+		case 'u':
+			localUser, err := getLocalUser()
+			if err != nil {
+				return "", err
+			}
+			writeValue(localUser)
 		case 'j':
 			if len(param.proxies) > 0 {
 				if !supportsTokenJ() {
