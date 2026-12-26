@@ -1,0 +1,933 @@
+.TH "TSSH" "1" "December 26, 2026" "tssh" "User Commands"
+.SH NAME
+tssh \- Highly OpenSSH\-compatible SSH client with extended features
+.SH SYNOPSIS
+.PP
+\f[B]tssh\f[R] [\f[B]\-h\f[R] | \f[B]\-\-help\f[R]]
+[\f[B]\-46AafgMNnsTtVvXxY\f[R]] [\f[B]\-c\f[R] \f[I]cipher_spec\f[R]]
+[\f[B]\-D\f[R] \f[I]bind_spec\f[R]]\&...
+.br
+\ \ \ \ \ \ \ [\f[B]\-F\f[R] \f[I]configfile\f[R]] [\f[B]\-i\f[R]
+\f[I]identity_file\f[R]]\&...
+[\f[B]\-J\f[R] \f[I]destination\f[R]] [\f[B]\-l\f[R]
+\f[I]login_name\f[R]]
+.br
+\ \ \ \ \ \ \ [\f[B]\-L\f[R] \f[I]forward_spec\f[R]]\&...
+[\f[B]\-O\f[R] \f[I]ctl_cmd\f[R]] [\f[B]\-o\f[R] \f[I]key=value\f[R]]
+[\f[B]\-p\f[R] \f[I]port\f[R]] [\f[B]\-R\f[R]
+\f[I]forward_spec\f[R]]\&...
+.br
+\ \ \ \ \ \ \ [\f[B]\-S\f[R] \f[I]ctl_path\f[R]] [\f[B]\-W\f[R]
+\f[I]host:port\f[R]] [\f[B]\-\-attach\f[R]] [\f[B]\-\-client\f[R]]
+[\f[B]\-\-debug\f[R]] [\f[B]\-\-dns\f[R] \f[I]server\f[R]]
+.br
+\ \ \ \ \ \ \ [\f[B]\-\-download\-path\f[R] \f[I]path\f[R]]
+[\f[B]\-\-dragfile\f[R]] [\f[B]\-\-enc\-secret\f[R]]
+[\f[B]\-\-install\-path\f[R] \f[I]path\f[R]]
+.br
+\ \ \ \ \ \ \ [\f[B]\-\-install\-trzsz\f[R]]
+[\f[B]\-\-install\-tsshd\f[R]] [\f[B]\-\-kcp\f[R]]
+[\f[B]\-\-list\-hosts\f[R]] [\f[B]\-\-new\-host\f[R]]
+.br
+\ \ \ \ \ \ \ [\f[B]\-\-quic\f[R]] [\f[B]\-\-reconnect\f[R]]
+[\f[B]\-\-relay\f[R]] [\f[B]\-\-remove\-host\-key\f[R]]
+[\f[B]\-\-tcp\f[R]]
+.br
+\ \ \ \ \ \ \ [\f[B]\-\-tracelog\f[R]] [\f[B]\-\-trzsz\-bin\-path\f[R]
+\f[I]path\f[R]] [\f[B]\-\-trzsz\-version\f[R] \f[I]version\f[R]]
+.br
+\ \ \ \ \ \ \ [\f[B]\-\-tsshd\-bin\-path\f[R] \f[I]path\f[R]]
+[\f[B]\-\-tsshd\-path\f[R] \f[I]path\f[R]] [\f[B]\-\-tsshd\-port\f[R]
+\f[I]port\-spec\f[R]]
+.br
+\ \ \ \ \ \ \ [\f[B]\-\-tsshd\-version\f[R] \f[I]version\f[R]]
+[\f[B]\-\-udp\f[R]] [\f[B]\-\-upload\-file\f[R] \f[I]path\f[R]]\&...
+[\f[B]\-\-zmodem\f[R]]
+.br
+\ \ \ \ \ \ \ [\f[I]destination\f[R] [\f[I]command\f[R]
+[\f[I]argument\f[R] \&...]]]
+.SH DESCRIPTION
+\f[B]tssh\f[R] is an SSH client designed as a drop\-in replacement for
+the OpenSSH client.
+It supports common OpenSSH client options and SSH configuration, and
+adds an interactive host selector, batch login, password and
+keyboard\-interactive authentication helpers, file transfer, and other
+features.
+.PP
+When \f[I]destination\f[R] is omitted, \f[B]tssh\f[R] opens an
+interactive host\-selection prompt.
+The prompt can search configured hosts and, in supported terminals,
+select multiple hosts for batch login.
+A destination may be a host alias from the SSH configuration file or
+\f[CR][user\(at]hostname[:port]\f[R].
+.PP
+In addition to ordinary TCP SSH, \f[B]tssh\f[R] can use the UDP
+transport provided by \f[B]tsshd\f[R].
+UDP mode supports reconnection and session roaming over changing network
+paths.
+The server must have \f[B]tsshd\f[R] installed and its UDP listening
+ports must be reachable from the client.
+.PP
+\f[B]tssh\f[R] also integrates with \f[B]trzsz\f[R] for file transfer
+and with \f[B]lrzsz\f[R] for ZMODEM transfers.
+These features require the corresponding tools and configuration; see
+the project documentation for details.
+.PP
+\f[B]tssh\f[R] can also be selected as the SSH transport by
+\f[B]scp\f[R] and \f[B]sftp\f[R] using their \f[B]\-S\f[R] option.
+.PP
+The positional arguments are:
+.TP
+\f[B]destination\f[R]
+Host alias from the SSH configuration file, or
+\f[CR][user\(at]hostname[:port]\f[R].
+.TP
+\f[B]command\f[R]
+Command to execute on the remote host instead of starting a login shell.
+.TP
+\f[B]argument\f[R]
+Additional arguments passed to the remote command.
+.SH OPTIONS
+.SS OpenSSH\-compatible options
+.TP
+\f[B]\-4\f[R]
+Force \f[B]tssh\f[R] to use IPv4 addresses only.
+.TP
+\f[B]\-6\f[R]
+Force \f[B]tssh\f[R] to use IPv6 addresses only.
+.TP
+\f[B]\-A\f[R]
+Enable forwarding of the SSH agent connection.
+.TP
+\f[B]\-a\f[R]
+Disable forwarding of the SSH agent connection.
+.TP
+\f[B]\-c\f[R] \f[I]cipher_spec\f[R]
+Select the cipher specification used to encrypt the session.
+.TP
+\f[B]\-D\f[R] \f[I]bind_spec\f[R]
+Set up a local dynamic application\-level port forwarding.
+\f[B]tssh\f[R] acts as a SOCKS5 proxy on the local TCP port or
+Unix\-domain socket.
+The TCP form is \f[B][bind_addr:]port\f[R].
+This option may be specified more than once.
+.TP
+\f[B]\-F\f[R] \f[I]configfile\f[R]
+Use an alternative per\-user SSH configuration file instead of the
+default.
+This command\-line option takes precedence over \f[B]ConfigPath\f[R] in
+the tssh configuration file.
+.TP
+\f[B]\-f\f[R]
+Run \f[B]tssh\f[R] in the background.
+This option implies \f[B]\-n\f[R].
+.TP
+\f[B]\-g\f[R]
+Allow remote hosts to connect to locally forwarded ports.
+.TP
+\f[B]\-i\f[R] \f[I]identity_file\f[R]
+Read the specified private key for public\-key authentication.
+This option may be specified more than once.
+.TP
+\f[B]\-J\f[R] \f[I]destination\f[R]
+Connect to the target host through one or more jump hosts.
+Multiple jump hosts may be separated by commas.
+.TP
+\f[B]\-L\f[R] \f[I]forward_spec\f[R]
+Forward a local TCP port or Unix\-domain socket to a destination
+reachable from the remote side.
+A TCP forwarding specification has the form
+\f[B][bind_addr:]port:host:hostport\f[R].
+A socket forwarding specification can use
+\f[B][bind_addr:]port:remote_socket\f[R],
+\f[B]local_socket:host:hostport\f[R], or
+\f[B]local_socket:remote_socket\f[R].
+Both TCP and UDP forwarding are supported.
+Prefix the specification with \f[B]udp/\f[R] (also \f[B]udp:\f[R],
+\f[B]udp_\f[R], or \f[B]udp\-\f[R]) to request UDP forwarding; UDP
+forwarding requires UDP mode.
+See \f[B]UDP PORT FORWARDING\f[R].
+This option may be specified more than once.
+.TP
+\f[B]\-l\f[R] \f[I]login_name\f[R]
+Log in to the remote machine using the specified user name.
+.TP
+\f[B]\-M\f[R]
+Enable master mode for connection multiplexing.
+.TP
+\f[B]\-N\f[R]
+Do not execute a remote command.
+This is useful for port forwarding and master connections.
+.TP
+\f[B]\-n\f[R]
+Do not read from standard input.
+.TP
+\f[B]\-O\f[R] \f[I]ctl_cmd\f[R]
+Send a control command to a multiplexing master.
+\f[B]tssh\f[R] supports all control command words supported by OpenSSH.
+The commands available depend on the OpenSSH version.
+.TP
+\f[B]\-o\f[R] \f[I]key\f[R]=\f[I]value\f[R]
+Set an option in the format used by \f[B]ssh_config\f[R](5).
+For example:
+.RS
+\f[CR]tssh \-o ProxyCommand=\(dqssh proxy nc %h %p\(dq\f[R]
+.RE
+.TP
+\f[B]\-p\f[R] \f[I]port\f[R]
+Connect to the remote host using the specified port.
+.TP
+\f[B]\-R\f[R] \f[I]forward_spec\f[R]
+Forward a remote TCP port or Unix\-domain socket to a destination
+reachable from the local side.
+A TCP forwarding specification has the form
+\f[B][bind_addr:]port:host:hostport\f[R].
+A socket forwarding specification can use
+\f[B][bind_addr:]port:local_socket\f[R],
+\f[B]remote_socket:host:hostport\f[R], or
+\f[B]remote_socket:local_socket\f[R].
+Both TCP and UDP forwarding are supported.
+Prefix the specification with \f[B]udp/\f[R] (also \f[B]udp:\f[R],
+\f[B]udp_\f[R], or \f[B]udp\-\f[R]) to request UDP forwarding; UDP
+forwarding requires UDP mode.
+See \f[B]UDP PORT FORWARDING\f[R].
+This option may be specified more than once.
+.TP
+\f[B]\-S\f[R] \f[I]ctl_path\f[R]
+Specify the control socket path for connection multiplexing.
+.TP
+\f[B]\-s\f[R]
+Request invocation of a remote subsystem.
+.TP
+\f[B]\-T\f[R]
+Disable pseudo\-terminal allocation.
+.TP
+\f[B]\-t\f[R]
+Force pseudo\-terminal allocation.
+.TP
+\f[B]\-v\f[R]
+Show the short version number and exit.
+.TP
+\f[B]\-V\f[R]
+Show detailed version information and exit.
+.TP
+\f[B]\-W\f[R] \f[I]host\f[R]:\f[I]port\f[R]
+Forward standard input and standard output to the specified host and
+port on the remote side.
+This is commonly used with \f[B]ProxyCommand\f[R].
+.TP
+\f[B]\-X\f[R]
+Enable untrusted X11 forwarding.
+.TP
+\f[B]\-x\f[R]
+Disable X11 forwarding.
+.TP
+\f[B]\-Y\f[R]
+Enable trusted X11 forwarding.
+.SS tssh\-specific options
+.TP
+\f[B]\-h\f[R], \f[B]\-\-help\f[R]
+Show help and exit.
+.TP
+\f[B]\-\-attach\f[R]
+Attach to an existing UDP session.
+This option implies \f[CR]\-\-udp\f[R].
+.TP
+\f[B]\-\-client\f[R]
+Force the trzsz process on a jump host to run in client mode.
+.TP
+\f[B]\-\-debug\f[R]
+Enable verbose debugging output, equivalent to the verbosity of OpenSSH
+\f[B]\-vvv\f[R].
+.TP
+\f[B]\-\-dns\f[R] \f[CR][udp://|tcp://]host[:port]\f[R]
+Use the specified DNS server instead of the system resolver.
+The default port is 53.
+The \f[B]udp://\f[R] or \f[B]tcp://\f[R] prefix selects the DNS
+transport.
+This option overrides \f[B]CustomDnsServer\f[R].
+.TP
+\f[B]\-\-download\-path\f[R] \f[I]path\f[R]
+Set the local destination directory for files received through trzsz
+(\f[B]tsz\f[R]) or ZMODEM (\f[B]sz\f[R]).
+.TP
+\f[B]\-\-dragfile\f[R]
+Enable dragging files and directories into the terminal to upload them
+to the remote host.
+.TP
+\f[B]\-\-enc\-secret\f[R]
+Obfuscate a secret for use in the tssh configuration.
+This is not secure encryption and must not be used as a substitute for
+protecting the configuration file and its contents.
+.TP
+\f[B]\-\-install\-path\f[R] \f[I]path\f[R]
+Set the remote installation directory used by
+\f[CR]\-\-install\-trzsz\f[R] and \f[CR]\-\-install\-tsshd\f[R].
+The default is \f[B]\(ti/.local/bin/\f[R].
+.TP
+\f[B]\-\-install\-trzsz\f[R]
+Install \f[B]trzsz\f[R] on the remote host.
+.TP
+\f[B]\-\-install\-tsshd\f[R]
+Install \f[B]tsshd\f[R] on the remote host.
+.TP
+\f[B]\-\-kcp\f[R]
+Use KCP as the transport protocol for SSH over UDP.
+.TP
+\f[B]\-\-list\-hosts\f[R]
+List hosts found in the SSH configuration.
+.TP
+\f[B]\-\-new\-host\f[R]
+Add a host to the SSH configuration using the interactive setup prompt.
+.TP
+\f[B]\-\-quic\f[R]
+Use QUIC as the transport protocol for SSH over UDP.
+.TP
+\f[B]\-\-reconnect\f[R]
+Restart \f[B]tssh\f[R] and reconnect after the process exits.
+In foreground mode, \f[B]tssh\f[R] prompts before restarting; in
+background mode, it restarts automatically.
+This option does not resume the previous SSH session.
+.TP
+\f[B]\-\-relay\f[R]
+Force the trzsz process on a jump host to run in relay mode.
+.TP
+\f[B]\-\-remove\-host\-key\f[R]
+Remove the matching host key entry from the user known\-hosts files
+before connecting.
+A backup of a modified file is saved with the \f[B].old\f[R] suffix.
+.TP
+\f[B]\-\-tcp\f[R]
+Force standard TCP SSH, overriding \f[B]UdpMode\f[R] from the SSH
+configuration.
+.TP
+\f[B]\-\-tracelog\f[R]
+Enable trace logs for trzsz detection and debugging.
+.TP
+\f[B]\-\-trzsz\-bin\-path\f[R] \f[I]path\f[R]
+Use the specified local trzsz installation archive instead of
+downloading one.
+.TP
+\f[B]\-\-trzsz\-version\f[R] \f[I]version\f[R]
+Install the specified trzsz version.
+.TP
+\f[B]\-\-tsshd\-bin\-path\f[R] \f[I]path\f[R]
+Use the specified local tsshd installation archive instead of
+downloading one.
+.TP
+\f[B]\-\-tsshd\-path\f[R] \f[I]path\f[R]
+Specify the path to the \f[B]tsshd\f[R] executable on the remote host.
+If this option is not set, the server searches for \f[B]tsshd\f[R] in
+\f[B]PATH\f[R].
+.TP
+\f[B]\-\-tsshd\-port\f[R] \f[I]port\-spec\f[R]
+Specify the UDP ports on which \f[B]tsshd\f[R] listens.
+The value may contain comma\-separated port numbers and port ranges.
+The default range is \f[B]61001\-61999\f[R].
+.TP
+\f[B]\-\-tsshd\-version\f[R] \f[I]version\f[R]
+Install the specified tsshd version.
+.TP
+\f[B]\-\-udp\f[R]
+Use SSH over UDP, in conjunction with \f[B]tsshd\f[R] on the remote
+host.
+QUIC is the default UDP transport protocol.
+.TP
+\f[B]\-\-upload\-file\f[R] \f[I]path\f[R]
+Upload the specified local file or directory to the remote host.
+This option may be specified more than once.
+.TP
+\f[B]\-\-zmodem\f[R]
+Enable ZMODEM file transfer using \f[B]lrzsz\f[R] (\f[B]rz\f[R] and
+\f[B]sz\f[R]).
+The required \f[B]lrzsz\f[R] programs must be available on the local and
+remote hosts.
+.SH CONFIGURATION
+.SS SSH configuration
+By default, \f[B]tssh\f[R] reads the per\-user SSH configuration from
+\f[B]\(ti/.ssh/config\f[R].
+On non\-Windows systems, it also reads \f[B]/etc/ssh/ssh_config\f[R]
+when the default per\-user configuration path is used.
+The user configuration takes precedence over the system configuration.
+.PP
+The \f[B]\-F\f[R] command\-line option selects an alternative per\-user
+SSH configuration file.
+The \f[B]ConfigPath\f[R] setting in the tssh configuration file can also
+change this path.
+Standard OpenSSH configuration options can be used in these files; see
+\f[B]ssh_config\f[R](5).
+The built\-in parser supports common OpenSSH configuration syntax.
+Set \f[B]UseOpenSSHConfig\f[R] to \f[B]yes\f[R] to evaluate the
+configuration with \f[B]ssh \-G\f[R], including \f[B]Match\f[R] blocks
+and \f[B]Match exec\f[R].
+This requires an \f[B]ssh\f[R] client that supports the \f[B]\-G\f[R]
+option.
+.PP
+\f[CR]tssh\f[R] also supports tssh\-specific directives in SSH
+configuration files.
+When such a directive is placed in \f[B]\(ti/.ssh/config\f[R] and the
+file must remain compatible with OpenSSH, prefix the directive with
+\f[B]#!!\f[R].
+OpenSSH treats the line as a comment, while \f[B]tssh\f[R] treats it as
+an active tssh directive.
+.SS tssh configuration
+The tssh configuration file uses \f[B]key = value\f[R] entries.
+The primary path is \f[B]$XDG_CONFIG_HOME/tssh/tssh.conf\f[R].
+If \f[B]XDG_CONFIG_HOME\f[R] is not set, the path defaults to
+\f[B]\(ti/.config/tssh/tssh.conf\f[R].
+The legacy \f[B]\(ti/.tssh.conf\f[R] is also read when it exists.
+If both files define the same setting, the value in the XDG
+configuration file takes precedence; the legacy file supplies settings
+that are not defined in the XDG file.
+.PP
+The following settings are supported:
+.TP
+\f[B]Language\f[R]
+Select the interactive prompt language: \f[B]english\f[R] or
+\f[B]chinese\f[R].
+.TP
+\f[B]ConfigPath\f[R]
+Path to the per\-user SSH configuration file.
+The default is \f[B]\(ti/.ssh/config\f[R].
+The \f[B]\-F\f[R] command\-line option takes precedence.
+.TP
+\f[B]ExConfigPath\f[R]
+Path to the tssh extended configuration file.
+The default is \f[B]\(ti/.ssh/password\f[R].
+See \f[B]FILES\f[R] for its scope and precedence.
+.TP
+\f[B]UseOpenSSHConfig\f[R]
+When set to \f[B]yes\f[R], use \f[B]ssh \-G\f[R] to evaluate the OpenSSH
+configuration, including \f[B]Match\f[R] blocks.
+The default is \f[B]no\f[R].
+.TP
+\f[B]FuzzyHostSelection\f[R]
+Enable fuzzy matching when selecting a host by a partial name.
+The default is \f[B]yes\f[R].
+.TP
+\f[B]DefaultUploadPath\f[R]
+Initial directory shown in the file\-selection dialog for uploads.
+If unset, the last\-used directory is used.
+.TP
+\f[B]DefaultDownloadPath\f[R]
+Automatically save downloaded files to this directory instead of showing
+a destination dialog.
+If unset, the destination dialog is shown for each download.
+Do not set this globally in \f[B]tssh.conf\f[R].
+If needed, configure it only in a matching \f[B]Host\f[R] block for a
+trusted host in \f[B]\(ti/.ssh/config\f[R] or
+\f[B]\(ti/.ssh/password\f[R].
+A compromised or untrusted server could initiate an incoming transfer
+that is saved without a destination prompt; an existing file could also
+be overwritten if its name is known.
+Downloaded files are not executed automatically, but may be dangerous if
+they are later opened or run.
+.TP
+\f[B]AllowedAutoUploadDirs\f[R]
+Directories from which files may be uploaded without showing a
+file\-selection dialog.
+Paths must be absolute or start with \f[B]\(ti/\f[R].
+Multiple paths may be separated by spaces; quote paths that contain
+spaces.
+Do not set this globally in \f[B]tssh.conf\f[R].
+Configure it only in a matching \f[B]Host\f[R] block for a trusted host,
+and allow access only to the directories that host needs.
+A compromised server could request files from these directories without
+an additional file\-selection prompt.
+.TP
+\f[B]DragFileUploadCommand\f[R]
+Default command used for drag\-and\-drop uploads.
+A per\-host setting in the SSH configuration takes precedence over this
+global setting.
+.TP
+\f[B]ProgressColorPair\f[R]
+Two colors used for the transfer progress\-bar gradient.
+.TP
+\f[B]ZmodemAutoRename\f[R]
+Automatically rename files when a name conflict occurs during ZMODEM
+transfers.
+The default is \f[B]no\f[R].
+.TP
+\f[B]PromptThemeLayout\f[R], \f[B]PromptThemeColors\f[R]
+Configure the host\-selection prompt layout and colors.
+.TP
+\f[B]PromptPageSize\f[R]
+Number of hosts displayed on each page of the host\-selection prompt.
+The default is \f[B]10\f[R].
+.TP
+\f[B]PromptDefaultMode\f[R]
+Initial mode of the host\-selection prompt: \f[B]normal\f[R] or
+\f[B]search\f[R].
+The default is \f[B]normal\f[R].
+.TP
+\f[B]PromptDetailItems\f[R]
+Fields displayed in the host\-selection prompt.
+The default is \f[B]Alias Host Port User GroupLabels IdentityFile
+ProxyCommand ProxyJump RemoteCommand UdpMode TsshdPath\f[R].
+.TP
+\f[B]PromptCursorIcon\f[R], \f[B]PromptSelectedIcon\f[R]
+Customize the cursor and selected\-host icons in the host\-selection
+prompt.
+.TP
+\f[B]PromptSearchPointer\f[R]
+Set the search input cursor style.
+The value \f[B]pipe\f[R] displays a vertical bar; the default is a solid
+block.
+.TP
+\f[B]SetTerminalTitle\f[R]
+Set the local terminal title after login.
+The value \f[B]yes\f[R] sets the title to the remote host; \f[B]rtt\f[R]
+also includes the connection round\-trip time.
+The title is not reset when the session ends.
+.TP
+\f[B]CustomDnsServer\f[R]
+Set the default DNS server.
+The \f[CR]\-\-dns\f[R] command\-line option overrides this setting.
+.SS Host\-specific tssh directives
+The following directives can be placed in the extended configuration
+file (\f[B]\(ti/.ssh/password\f[R] by default) or in a matching
+\f[B]Host\f[R] block in \f[B]\(ti/.ssh/config\f[R].
+Prefix tssh\-only directives in \f[B]\(ti/.ssh/config\f[R] with
+\f[B]#!!\f[R] so that OpenSSH treats them as comments.
+The extended file is not a general\-purpose OpenSSH configuration file:
+ordinary SSH settings such as \f[B]HostName\f[R], \f[B]User\f[R], and
+\f[B]Port\f[R] are not read from it.
+The UDP forwarding directives described in \f[B]UDP PORT FORWARDING\f[R]
+are also read from this file.
+.SS Authentication secrets
+\f[B]Password\f[R], \f[B]Passphrase\f[R],
+\f[B]QuestionAnswer\f[R]\f[I]N\f[R], and \f[B]TotpSecret\f[R]\f[I]N\f[R]
+configure passwords, private\-key passphrases, keyboard\-interactive
+answers, and TOTP shared secrets.
+\f[B]OtpCommand\f[R]\f[I]N\f[R] runs a local command to obtain a
+one\-time password.
+The \f[B]N\f[R] suffix is a one\-based question or entry number.
+These settings can also be associated with a question by using the
+hexadecimal encoding of the prompt as the directive name (for example,
+\f[B]otp636f64653a20\f[R] for the prompt \f[CR]code:\f[R]).
+.IP \(bu 2
+Prefix a secret key with \f[B]enc\f[R] (for example,
+\f[B]encPassword\f[R] or \f[B]encQuestionAnswer1\f[R]) to use a value
+generated by \f[B]\-\-enc\-secret\f[R].
+OTP command values can also be encrypted (for example,
+\f[B]encOtpCommand1\f[R]).
+.IP \(bu 2
+Append \f[B]Command\f[R] to a supported secret key (for example,
+\f[B]PasswordCommand\f[R]) to run a local command and use its standard
+output as the secret value.
+.IP \(bu 2
+When multiple forms are configured for the same secret, the encrypted
+value is tried first, followed by the command result and then the
+plain\-text value.
+.PP
+The encoded values are obfuscation, not secure encryption; protect the
+configuration files and any commands that retrieve secrets.
+.SS Automated interactive login
+\f[B]Expect\f[R] and \f[B]CtrlExpect\f[R] directives automate responses
+to interactive prompts.
+The \f[B]CtrlExpect\f[R] family has the same directives with a
+\f[B]Ctrl\f[R] prefix and is used when the connection is handled by a
+multiplexing control master.
+The \f[B]N\f[R] suffix is the one\-based interaction step number.
+.IP \(bu 2
+\f[B]ExpectCount\f[R]: Number of prompt/response steps.
+The default is \f[B]0\f[R] (disabled).
+.IP \(bu 2
+\f[B]ExpectTimeout\f[R]: Overall timeout in seconds.
+The default is \f[B]30\f[R]; \f[B]0\f[R] disables the timeout.
+.IP \(bu 2
+\f[B]ExpectPattern\f[R]\f[I]N\f[R]: Wildcard pattern to wait for at step
+\f[I]N\f[R].
+.IP \(bu 2
+\f[B]ExpectRegex\f[R]\f[I]N\f[R]: Go regular expression to match raw
+server output at step \f[I]N\f[R].
+If both \f[B]ExpectRegex\f[R]\f[I]N\f[R] and
+\f[B]ExpectPattern\f[R]\f[I]N\f[R] are set, the regular expression takes
+precedence.
+.IP \(bu 2
+\f[B]ExpectSendPass\f[R]\f[I]N\f[R]: Encrypted password or secret to
+send at step \f[I]N\f[R].
+\f[B]tssh\f[R] sends a carriage return after the secret.
+If both this directive and \f[B]ExpectSendText\f[R]\f[I]N\f[R] are set,
+\f[B]ExpectSendPass\f[R]\f[I]N\f[R] takes precedence.
+.IP \(bu 2
+\f[B]ExpectSendText\f[R]\f[I]N\f[R]: Text to send at step \f[I]N\f[R].
+The escape sequences \f[CR]\(rsr\f[R], \f[CR]\(rsn\f[R],
+\f[CR]\(rst\f[R], and \f[CR]\(rs\(rs\f[R] represent carriage return,
+newline, tab, and a literal backslash.
+An unescaped \f[CR]|\f[R] separates text segments and inserts a delay
+between them.
+.IP \(bu 2
+\f[B]ExpectSendTotp\f[R]\f[I]N\f[R] and
+\f[B]ExpectSendEncTotp\f[R]\f[I]N\f[R]: Plain\-text or encrypted TOTP
+secret used to generate the one\-time code for step \f[I]N\f[R].
+.IP \(bu 2
+\f[B]ExpectSendOtp\f[R]\f[I]N\f[R] and
+\f[B]ExpectSendEncOtp\f[R]\f[I]N\f[R]: Local command or encrypted
+command used to obtain the one\-time code for step \f[I]N\f[R].
+.IP \(bu 2
+\f[B]ExpectCaseSendText\f[R]\f[I]N\f[R] and
+\f[B]ExpectCaseSendPass\f[R]\f[I]N\f[R]: Optional responses to
+alternative prompts encountered before the main pattern at step
+\f[I]N\f[R].
+Each directive may be repeated.
+The text form takes a prompt pattern followed by the response; the
+password form takes a prompt pattern followed by an encrypted secret.
+.IP \(bu 2
+\f[B]ExpectPassSleep\f[R]: Set to \f[B]each\f[R] to pause between
+password characters, or \f[B]enter\f[R] to pause only before sending the
+final Enter.
+The default is \f[B]no\f[R] delay.
+.IP \(bu 2
+\f[B]ExpectSleepMS\f[R]: Delay in milliseconds used when the password or
+text sender inserts a delay.
+The default is \f[B]100\f[R] milliseconds.
+.PP
+\f[B]ExpectRegex\f[R]\f[I]N\f[R] matches the server\(cqs raw output,
+while \f[B]ExpectPattern\f[R]\f[I]N\f[R] matches the escaped output.
+Capture groups from regular\-expression matches can be referenced by
+subsequent \f[B]ExpectSendText\f[R]\f[I]N\f[R] values: use \f[B]%1\f[R]
+for a numbered capture, \f[B]%{10}\f[R] for a capture index greater than
+9, or \f[B]%{name}\f[R] for a named capture group.
+The tokens \f[B]%h\f[R], \f[B]%p\f[R], \f[B]%r\f[R], \f[B]%n\f[R],
+\f[B]%l\f[R], \f[B]%L\f[R], and \f[B]%j\f[R] are also expanded in
+regular expressions and send\-text values; expanded values are treated
+as literal text in regular expressions.
+Use \f[B]%%\f[R] for a literal percent sign.
+.SS Host selection
+.TP
+\f[B]HideHost\f[R]
+Set to \f[B]yes\f[R] to omit the matching host alias from the
+interactive host selector.
+.TP
+\f[B]GroupLabels\f[R]
+Add one or more labels to a host for grouping and filtering in the
+interactive host selector.
+Labels are separated by whitespace; values from multiple matching
+configuration entries are combined.
+.SS File transfer
+.TP
+\f[B]EnableTrzsz\f[R]
+Set to \f[B]no\f[R] to disable trzsz file transfer integration.
+.TP
+\f[B]EnableDragFile\f[R]
+Set to \f[B]yes\f[R] to enable drag\-and\-drop uploads.
+.TP
+\f[B]EnableZmodem\f[R]
+Set to \f[B]yes\f[R] to enable ZMODEM (\f[B]rz\f[R]/\f[B]sz\f[R])
+integration without specifying \f[B]\-\-zmodem\f[R] on the command line.
+.TP
+\f[B]AllowedAutoUploadDirs\f[R]
+Directories from which files may be uploaded without a file\-selection
+dialog.
+Paths must be absolute or start with \f[B]\(ti/\f[R]; quote paths that
+contain spaces.
+Configure this only for trusted hosts and only for the directories each
+host needs.
+A compromised server may request files from these directories without an
+additional selection prompt.
+.TP
+\f[B]DragFileUploadCommand\f[R]
+Command used for drag\-and\-drop uploads.
+A host\-specific value overrides the global
+\f[B]DragFileUploadCommand\f[R] in \f[B]tssh.conf\f[R].
+.TP
+\f[B]DefaultUploadPath\f[R] and \f[B]DefaultDownloadPath\f[R]
+Set the initial upload directory and automatic download destination.
+Configure \f[B]DefaultDownloadPath\f[R] only for trusted hosts; see
+\f[B]tssh configuration\f[R] above for its security implications.
+.TP
+\f[B]ZmodemAutoRename\f[R]
+Set to \f[B]yes\f[R] to automatically rename incoming ZMODEM files when
+a file with the same name already exists.
+The default is \f[B]no\f[R].
+.SS Waypipe
+.TP
+\f[B]EnableWaypipe\f[R]
+Set to \f[B]yes\f[R] to enable automatic Wayland forwarding through
+\f[B]waypipe\f[R].
+.TP
+\f[B]WaypipeClientPath\f[R], \f[B]WaypipeServerPath\f[R]
+Paths to the local and remote \f[B]waypipe\f[R] executables.
+If unset, \f[B]waypipe\f[R] is searched for in \f[B]PATH\f[R] on the
+corresponding host.
+.TP
+\f[B]WaypipeClientOption\f[R], \f[B]WaypipeServerOption\f[R]
+Additional options passed to the local and remote \f[B]waypipe\f[R]
+processes.
+Do not specify options that select the socket, login shell, display,
+client, or server mode; \f[B]tssh\f[R] supplies those itself.
+.SS Other
+.TP
+\f[B]DnsSrvName\f[R]
+Resolve the specified DNS SRV name to obtain the connection hostname and
+port.
+The SRV lookup uses the SSH service record \f[CR]_ssh._tcp\f[R].
+.TP
+\f[B]ServerAliveAlways\f[R]
+Set to \f[B]yes\f[R] to send a keep\-alive request at every
+\f[B]ServerAliveInterval\f[R], even when data has recently been received
+from the server.
+By default, keep\-alives follow the standard OpenSSH behavior and are
+sent only after a period with no received data.
+.TP
+\f[B]ConsoleEscapeTime\f[R]
+Number of seconds within which the \f[B]\(ti\f[R] escape character must
+be entered after pressing Enter to open the tssh console.
+The default is \f[B]1\f[R] second; set to \f[B]0\f[R] to disable the
+console shortcut.
+.TP
+\f[B]EnableOSC52\f[R]
+Set to \f[B]yes\f[R] to allow remote applications to update the local
+clipboard using OSC 52 escape sequences.
+.SH UDP MODE
+UDP mode uses \f[B]tsshd\f[R] on the remote host.
+Enable it with \f[CR]\-\-udp\f[R], \f[CR]\-\-quic\f[R],
+\f[CR]\-\-kcp\f[R], or the \f[B]UdpMode\f[R] SSH configuration
+directive.
+\f[B]UdpMode\f[R] accepts \f[B]no\f[R], \f[B]yes\f[R], \f[B]QUIC\f[R],
+or \f[B]KCP\f[R].
+\f[B]no\f[R] is the default; \f[B]yes\f[R] selects QUIC.
+\f[CR]\-\-udp\f[R] also selects QUIC unless \f[CR]\-\-kcp\f[R] or
+\f[CR]\-\-quic\f[R] is specified.
+Use \f[CR]\-\-tcp\f[R] to force a normal TCP SSH connection even when
+\f[B]UdpMode\f[R] is enabled in the SSH configuration.
+.PP
+To start a UDP session, \f[B]tssh\f[R] first connects over SSH and
+starts a separate \f[B]tsshd\f[R] process for the session.
+\f[B]tsshd\f[R] listens on an available UDP port from the configured
+range and sends the connection details to \f[B]tssh\f[R] over the SSH
+channel.
+The SSH connection is then closed and the interactive session runs over
+UDP.
+The remote host must have \f[B]tsshd\f[R] installed, and the selected
+UDP port must be reachable from the client.
+.PP
+The following SSH configuration directives control UDP mode.
+They can be placed in \f[B]\(ti/.ssh/config\f[R] (prefix them with
+\f[B]#!!\f[R] to keep the file compatible with OpenSSH) or in the
+extended configuration file described in \f[B]FILES\f[R].
+.TP
+\f[B]TsshdPort\f[R]
+UDP port numbers or ranges from which \f[B]tsshd\f[R] selects a
+listening port.
+The default is \f[B]61001\-61999\f[R].
+Multiple ports and ranges can be separated by commas, for example
+\f[B]6022,7022,8010\-8020\f[R].
+The \f[B]\-\-tsshd\-port\f[R] option overrides this setting.
+\f[B]UdpPort\f[R] is recognized as a backward\-compatible alias when
+\f[B]TsshdPort\f[R] is unset.
+.TP
+\f[B]TsshdPath\f[R]
+Path to the remote \f[B]tsshd\f[R] executable.
+If unset, \f[B]tsshd\f[R] is searched for in the remote \f[B]PATH\f[R].
+The \f[CR]\-\-tsshd\-path\f[R] option overrides this setting.
+.TP
+\f[B]UdpAliveTimeout\f[R]
+Maximum disconnection duration before both \f[B]tssh\f[R] and
+\f[B]tsshd\f[R] exit and the session can no longer be reconnected.
+The default is \f[B]1w3d\f[R] (10 days).
+Values may use \f[B]w\f[R], \f[B]d\f[R], \f[B]h\f[R], \f[B]m\f[R], and
+\f[B]s\f[R] units for weeks, days, hours, minutes, and seconds.
+.TP
+\f[B]UdpHeartbeatTimeout\f[R]
+Disconnection duration before \f[B]tssh\f[R] starts trying to reconnect
+through a new network path.
+The default is \f[B]3\f[R] seconds.
+.TP
+\f[B]UdpReconnectTimeout\f[R]
+Disconnection duration before \f[B]tssh\f[R] displays a connection\-lost
+notification.
+The default is \f[B]15\f[R] seconds.
+.TP
+\f[B]UdpReconnectExitKey\f[R]
+Shortcut used to exit or detach while waiting for reconnection.
+It accepts \f[B]none\f[R], \f[B]ctrl+\f[R] followed by a letter, or
+\f[B]\(ha\f[R] followed by a letter.
+The default is \f[B]\(had\f[R] (Ctrl+D).
+.TP
+\f[B]ShowNotificationOnTop\f[R], \f[B]ShowFullNotifications\f[R]
+Control the placement and detail of connection\-loss notifications.
+Both default to \f[B]yes\f[R].
+.TP
+\f[B]UdpProxyMode\f[R]
+Transport used by the UDP proxy.
+The default is \f[B]UDP\f[R].
+Set it to \f[B]TCP\f[R] when UDP traffic is blocked; this may increase
+latency.
+.TP
+\f[B]UdpMTU\f[R]
+Maximum transmission unit for UDP packets.
+The default is \f[B]1400\f[R].
+.TP
+\f[B]UdpSessionAttach\f[R]
+Allow attaching to an existing session.
+The default is \f[B]no\f[R].
+When enabled, the current session is also made attachable.
+.TP
+\f[B]UdpSessionName\f[R]
+Name used to find or create a session when session attachment is enabled
+or \f[CR]\-\-attach\f[R] is specified.
+.TP
+\f[B]UdpCompression\f[R]
+Compression for UDP session output.
+The default is \f[B]zstd\f[R] when the server supports it.
+Set to \f[B]none\f[R] to disable compression.
+.PP
+Use \f[CR]\-\-attach\f[R] to request attachment to a UDP session.
+It implies \f[CR]\-\-udp\f[R].
+When \f[B]UdpSessionAttach\f[R] is enabled, the current session is also
+made attachable for later logins.
+\f[B]UdpSessionName\f[R] selects the session name: if a session with
+that name exists, \f[B]tssh\f[R] attaches to it; otherwise, a new
+session with that name is created.
+.SS UDP multiplexing
+In UDP mode, \f[B]tssh\f[R] provides its own connection multiplexing.
+The first connection can run as a master with \f[B]\-M\f[R] and
+\f[B]\-S\f[R]; later \f[B]tssh\f[R] connections can reuse that UDP
+connection.
+OpenSSH clients, including \f[B]ssh\f[R], \f[B]scp\f[R], and
+\f[B]rsync\f[R], cannot connect to a UDP master.
+\f[B]ControlPersist\f[R] is not supported in UDP mode.
+Through a UDP control socket, X11 forwarding, SSH agent forwarding, and
+UDP port forwarding are not supported.
+A remote forwarding request that asks the server to allocate the
+listening port automatically (port \f[B]0\f[R]) is not supported through
+the UDP control socket.
+.SS UDP port forwarding
+UDP port forwarding is available only when \f[B]tssh\f[R] is running in
+UDP mode.
+The \f[B]\-L\f[R] and \f[B]\-R\f[R] command\-line options accept UDP
+forwarding specifications with a \f[B]udp/\f[R] prefix; the slash may
+also be written as \f[B]udp:\f[R], \f[B]udp_\f[R], or \f[B]udp\-\f[R].
+For example:
+.IP
+.EX
+tssh \-\-udp \-L udp/127.0.0.1:9000:127.0.0.1:9001 host
+tssh \-\-udp \-R udp/127.0.0.1:9000:127.0.0.1:9001 host
+.EE
+.PP
+The corresponding configuration directives are \f[B]UdpLocalForward\f[R]
+and \f[B]UdpRemoteForward\f[R].
+The supported local\-forward forms are:
+.IP
+.EX
+UdpLocalForward [bind_address:]port host:hostport
+UdpLocalForward [bind_address:]port /remote_socket
+UdpLocalForward /local_socket host:hostport
+UdpLocalForward /local_socket /remote_socket
+.EE
+.PP
+The supported remote\-forward forms are:
+.IP
+.EX
+UdpRemoteForward [bind_address:]port host:hostport
+UdpRemoteForward [bind_address:]port /local_socket
+UdpRemoteForward /remote_socket host:hostport
+UdpRemoteForward /remote_socket /local_socket
+.EE
+.PP
+\f[B]ForwardUdpTimeout\f[R] controls the idle timeout for a UDP
+forwarding session and defaults to \f[B]5 minutes\f[R].
+.SH FILES
+.TP
+\f[B]$XDG_CONFIG_HOME/tssh/tssh.conf\f[R]
+Main tssh configuration file.
+If \f[B]XDG_CONFIG_HOME\f[R] is unset, the default path is
+\f[B]\(ti/.config/tssh/tssh.conf\f[R].
+It is loaded before the legacy configuration file.
+.TP
+\f[B]\(ti/.tssh.conf\f[R]
+Legacy tssh configuration file.
+It is also loaded when present, but settings defined in the XDG
+configuration file take precedence.
+.TP
+\f[B]\(ti/.ssh/config\f[R]
+Default per\-user SSH configuration file.
+Its path can be changed with \f[B]ConfigPath\f[R] or \f[B]\-F\f[R].
+It can contain both OpenSSH options and tssh\-specific directives.
+.TP
+\f[B]\(ti/.ssh/password\f[R]
+Default tssh extended configuration file, configurable with
+\f[B]ExConfigPath\f[R].
+This file is not a general\-purpose OpenSSH configuration file; ordinary
+SSH settings such as \f[B]HostName\f[R], \f[B]User\f[R], and
+\f[B]Port\f[R] are not read from it.
+Tssh\-specific directives may also be placed in
+\f[B]\(ti/.ssh/config\f[R] (prefix them with \f[B]#!!\f[R] to keep the
+file compatible with OpenSSH).
+For a single\-value tssh directive defined in more than one file, the
+value in this file takes precedence over the per\-user SSH configuration
+file and the system SSH configuration file.
+Multi\-value directives may collect values from more than one
+configuration source.
+Where supported, a command\-line option or \f[B]\-o\f[R] value can
+override a configured value.
+.TP
+\f[B]/etc/ssh/ssh_config\f[R]
+System\-wide SSH configuration file.
+It is read on non\-Windows systems when the default per\-user SSH
+configuration path is used.
+.TP
+\f[B]\(ti/.ssh/known_hosts\f[R], \f[B]\(ti/.ssh/known_hosts2\f[R]
+Default per\-user files containing trusted remote host keys.
+The paths can be changed with \f[B]UserKnownHostsFile\f[R].
+.TP
+\f[B]/etc/ssh/ssh_known_hosts\f[R], \f[B]/etc/ssh/ssh_known_hosts2\f[R]
+Default system\-wide files containing trusted remote host keys.
+The paths can be changed with \f[B]GlobalKnownHostsFile\f[R].
+.SH ENVIRONMENT
+.TP
+\f[B]XDG_CONFIG_HOME\f[R]
+Base directory for the XDG tssh configuration file.
+When unset, \f[B]\(ti/.config\f[R] is used.
+.SH EXAMPLES
+Connect to a host alias from \f[B]\(ti/.ssh/config\f[R]:
+.IP
+.EX
+tssh example
+.EE
+.PP
+Connect to a host using a non\-default port and user name:
+.IP
+.EX
+tssh \-p 2222 \-l alice example.org
+.EE
+.PP
+Connect through a jump host:
+.IP
+.EX
+tssh \-J bastion example.org
+.EE
+.PP
+Connect using QUIC over UDP:
+.IP
+.EX
+tssh \-\-udp example.org
+.EE
+.PP
+Upload a local file to the remote host using the remote \f[B]trz\f[R]
+command:
+.IP
+.EX
+tssh \-\-upload\-file ./report.txt example.org \(aq\(ti/.local/bin/trz \-d /tmp/\(aq
+.EE
+.PP
+Download files from the remote host using \f[B]tsz\f[R]:
+.IP
+.EX
+tssh \-t \-\-client \-\-download\-path /tmp/ example.org \(aqtsz \-d /path/to/file\(aq
+.EE
+.SH SEE ALSO
+\f[B]ssh\f[R](1), \f[B]ssh_config\f[R](5), \f[B]ssh\-keygen\f[R](1),
+\f[B]scp\f[R](1), \f[B]sftp\f[R](1), \f[B]mosh\f[R](1),
+\f[B]tsshd\f[R](1)
+.PP
+The full documentation is available in \f[B]README.en.md\f[R] and
+\f[B]README.cn.md\f[R] in the source repository, and at \c
+.UR https://trzsz.github.io/tssh
+.UE \c
+\&.
+.SH AUTHORS
+Lonny Wong\c
+\&.

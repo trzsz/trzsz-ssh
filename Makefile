@@ -1,5 +1,6 @@
-BIN_DIR := ./bin
-BIN_DST := /usr/bin
+BIN_DIR  := ./bin
+PREFIX   ?= /usr
+BIN_DST  ?= $(PREFIX)/bin
 MAN1_DST ?= $(PREFIX)/share/man/man1
 PANDOC   ?= pandoc
 
@@ -50,5 +51,7 @@ ifdef WIN_TARGET
 	@echo install target is not supported for Windows
 else
 	@mkdir -p ${DESTDIR}${BIN_DST}
-	cp ${BIN_DIR}/tssh ${DESTDIR}${BIN_DST}/
+	install -m 755 ${BIN_DIR}/tssh ${DESTDIR}${BIN_DST}/tssh
+	@mkdir -p ${DESTDIR}${MAN1_DST}
+	install -m 644 tssh.1 ${DESTDIR}${MAN1_DST}/tssh.1
 endif
