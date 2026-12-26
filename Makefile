@@ -1,5 +1,7 @@
 BIN_DIR := ./bin
 BIN_DST := /usr/bin
+MAN1_DST ?= $(PREFIX)/share/man/man1
+PANDOC   ?= pandoc
 
 ifdef GOOS
 	ifeq (${GOOS}, windows)
@@ -25,7 +27,7 @@ else
 	GO_TEST := ${shell basename `which gotest 2>/dev/null` 2>/dev/null || echo go test}
 endif
 
-.PHONY: all clean test install
+.PHONY: all clean man test install
 
 all: ${BIN_DIR}/${TSSH}
 
@@ -34,6 +36,11 @@ ${BIN_DIR}/${TSSH}: $(wildcard ./cmd/tssh/*.go ./tssh/*.go) go.mod go.sum
 
 clean:
 	$(foreach f, $(wildcard ${BIN_DIR}/*), $(RM) $(f);)
+
+man: tssh.1
+
+tssh.1: tssh.1.md
+	$(PANDOC) --standalone --to man -V pandoc-version= --output $@ $<
 
 test:
 	${GO_TEST} -p 1 -v -count=1 ./...
