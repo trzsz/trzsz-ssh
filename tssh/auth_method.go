@@ -400,7 +400,7 @@ func getPublicKeysAuthMethod(param *sshParam) ssh.AuthMethod {
 
 	var certFiles []string
 	for _, certFile := range getAllOptionConfig(args, "CertificateFile") {
-		expandedCertFile, err := expandTokens(certFile, param, "%CdhijkLlnpru")
+		expandedCertFile, err := expandTokensAndEnv(certFile, param, "%CdhijkLlnpru")
 		if err != nil {
 			warning("expand CertificateFile [%s] failed: %v", certFile, err)
 			continue
@@ -432,7 +432,7 @@ func getPublicKeysAuthMethod(param *sshParam) ssh.AuthMethod {
 		identities = append(identities, resolveHomeDir(identity))
 	}
 	for _, identity := range getAllOptionConfig(args, "IdentityFile") {
-		expandedIdentity, err := expandTokens(identity, param, "%CdhijkLlnpru")
+		expandedIdentity, err := expandTokensAndEnv(identity, param, "%CdhijkLlnpru")
 		if err != nil {
 			warning("expand IdentityFile [%s] failed: %v", identity, err)
 			continue

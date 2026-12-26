@@ -44,7 +44,7 @@ func getAgentAddr(param *sshParam) (string, error) {
 		if strings.EqualFold(addr, "none") {
 			return "", nil
 		}
-		expandedAddr, err := expandTokens(addr, param, "%CdhijkLlnpru")
+		expandedAddr, err := expandTokensAndEnv(addr, param, "%CdhijkLlnpru")
 		if err != nil {
 			return "", fmt.Errorf("expand IdentityAgent [%s] failed: %v", addr, err)
 		}
