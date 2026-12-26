@@ -33,7 +33,7 @@ import (
 	"strings"
 )
 
-const kTsshVersion = "0.1.29"
+const kTsshVersion = "0.1.30"
 
 // buildTag stores the version tag injected at build time via -ldflags.
 var buildTag = ""
