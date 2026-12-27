@@ -179,7 +179,7 @@ func getHostKeyCallback(param *sshParam) (ssh.HostKeyCallback, []string, error) 
 		for _, path := range knownHostsFiles {
 			var resolvedPath string
 			if user {
-				expandedPath, err := expandTokens(path, param, "%CdhijkLlnpru")
+				expandedPath, err := expandTokensAndEnv(path, param, "%CdhijkLlnpru")
 				if err != nil {
 					return fmt.Errorf("expand UserKnownHostsFile [%s] failed: %v", path, err)
 				}

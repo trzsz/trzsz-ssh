@@ -141,6 +141,59 @@ func TestLocalUserTokens(t *testing.T) {
 	assertExpanded("%%d%%i%%u", "%d%i%u")
 }
 
+func TestEnvironmentVariables(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+
+	t.Setenv("TSSH_TEST_DIR", "/home/penny")
+	t.Setenv("TSSH_TEST_TOKEN", "100%h")
+	t.Setenv("TSSH_TEST_EMPTY", "")
+
+	param := &sshParam{
+		args: &sshArgs{Destination: "dest"},
+		host: "127.0.0.1",
+		port: "1337",
+		user: "remote",
+	}
+	assertExpanded := func(original, expanded string) {
+		t.Helper()
+		result, err := expandTokensAndEnv(original, param, "%CdhijkLlnpru")
+		require.Nil(err)
+		assert.Equal(expanded, result)
+	}
+	assertError := func(original, errMsg string) {
+		t.Helper()
+		_, err := expandTokensAndEnv(original, param, "%CdhijkLlnpru")
+		require.NotNil(err)
+		assert.Equal(errMsg, err.Error())
+	}
+
+	assertExpanded("${TSSH_TEST_DIR}/.ssh/id_ed25519", "/home/penny/.ssh/id_ed25519")
+	assertExpanded("${TSSH_TEST_DIR}/%r@%h:%p", "/home/penny/remote@127.0.0.1:1337")
+	assertExpanded("a${TSSH_TEST_EMPTY}b", "ab")
+	assertExpanded("${TSSH_TEST_TOKEN}", "100%h") // the value is not expanded again
+	assertExpanded("$TSSH_TEST_DIR/$", "$TSSH_TEST_DIR/$")
+
+	assertError("${TSSH_TEST_UNSET}/a", "environment variable [${TSSH_TEST_UNSET}] in [${TSSH_TEST_UNSET}/a] is not set")
+	assertError("/a/${TSSH_TEST_DIR", "environment variable [${TSSH_TEST_DIR] in [/a/${TSSH_TEST_DIR] is not closed")
+	assertError("/a/${}", "environment variable name [${}] in [/a/${}] is empty")
+
+	// the shell expands them in commands
+	result, err := expandTokens("nc ${TSSH_TEST_DIR} %h", param, "%hnpr")
+	require.Nil(err)
+	assert.Equal("nc ${TSSH_TEST_DIR} 127.0.0.1", result)
+
+	forward, err := parseForwardCfg(param, false, "${TSSH_TEST_DIR}/a.sock ${TSSH_TEST_DIR}/b.sock")
+	require.Nil(err)
+	require.NotNil(forward.bindAddr)
+	assert.Equal("/home/penny/a.sock", *forward.bindAddr)
+	assert.Equal("/home/penny/b.sock", forward.destHost)
+
+	socket, err := resolveControlSocket(param, "${TSSH_TEST_DIR}/%r@%h")
+	require.Nil(err)
+	assert.Equal("/home/penny/remote@127.0.0.1", socket)
+}
+
 func TestProxyJumpToken(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)

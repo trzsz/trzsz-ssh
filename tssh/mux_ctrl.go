@@ -61,9 +61,9 @@ func getControlMasterMode(args *sshArgs) (master, auto bool) {
 	return false, false
 }
 
-// resolveControlSocket expands the ControlPath tokens for the given SSH parameters.
+// resolveControlSocket expands the ControlPath tokens and environment variables for the given SSH parameters.
 func resolveControlSocket(param *sshParam, ctrlPath string) (string, error) {
-	socket, err := expandTokens(ctrlPath, param, "%CdhijkLlnpru")
+	socket, err := expandTokensAndEnv(ctrlPath, param, "%CdhijkLlnpru")
 	if err != nil {
 		return "", fmt.Errorf("expand ControlPath [%s] failed: %v", ctrlPath, err)
 	}
