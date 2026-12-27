@@ -13,18 +13,20 @@ tssh - Highly OpenSSH-compatible SSH client with extended features
 
 # SYNOPSIS
 
-| **tssh** [**-h** | **\--help**] [**-46AafgMNnsTtVvXxY**] [**-c** *cipher_spec*] [**-D** *bind_spec*]...
-|        [**-F** *configfile*] [**-i** *identity_file*]... [**-J** *destination*] [**-l** *login_name*]
-|        [**-L** *forward_spec*]... [**-O** *ctl_cmd*] [**-o** *key=value*]... [**-p** *port*]
-|        [**-R** *forward_spec*]... [**-S** *ctl_path*] [**-W** *host:port*] [**\--attach**]
-|        [**\--client**] [**\--debug**] [**\--dns** *server*] [**\--download-path** *path*]
-|        [**\--dragfile**] [**\--enc-secret**] [**\--install-path** *path*] [**\--install-trzsz**]
-|        [**\--install-tsshd**] [**\--kcp**] [**\--list-hosts**] [**\--new-host**]
-|        [**\--quic**] [**\--reconnect**] [**\--relay**] [**\--remove-host-key**] [**\--tcp**]
-|        [**\--tracelog**] [**\--trzsz-bin-path** *path*] [**\--trzsz-version** *version*]
-|        [**\--tsshd-bin-path** *path*] [**\--tsshd-path** *path*] [**\--tsshd-port** *port-spec*]
-|        [**\--tsshd-version** *version*] [**\--udp**] [**\--upload-file** *path*]... [**\--zmodem**]
-|        [*destination* [*command* [*argument* ...]]]
+**tssh** [**-h**&nbsp;|&nbsp;**\--help**] [**-46AafgMNnsTtVvXxY**] [**-c**&nbsp;*cipher_spec*]
+  [**-D**&nbsp;*bind_spec*]... [**-F**&nbsp;*configfile*] [**-i**&nbsp;*identity_file*]...
+  [**-J**&nbsp;*destination*] [**-l**&nbsp;*login_name*] [**-L**&nbsp;*forward_spec*]...
+  [**-O**&nbsp;*ctl_cmd*] [**-o**&nbsp;*key=value*]... [**-p**&nbsp;*port*]
+  [**-R**&nbsp;*forward_spec*]... [**-S**&nbsp;*ctl_path*] [**-W**&nbsp;*host:port*]
+  [**\--attach**] [**\--client**] [**\--debug**] [**\--dns**&nbsp;*server*]
+  [**\--download-path**&nbsp;*path*] [**\--dragfile**] [**\--enc-secret**]
+  [**\--install-path**&nbsp;*path*] [**\--install-trzsz**] [**\--install-tsshd**] [**\--kcp**]
+  [**\--list-hosts**] [**\--new-host**] [**\--quic**] [**\--reconnect**] [**\--relay**]
+  [**\--remove-host-key**] [**\--tcp**] [**\--tracelog**] [**\--trzsz-bin-path**&nbsp;*path*]
+  [**\--trzsz-version**&nbsp;*version*] [**\--tsshd-bin-path**&nbsp;*path*]
+  [**\--tsshd-path**&nbsp;*path*] [**\--tsshd-port**&nbsp;*port-spec*]
+  [**\--tsshd-version**&nbsp;*version*] [**\--udp**] [**\--upload-file**&nbsp;*path*]...
+  [**\--zmodem**] [*destination*&nbsp;[*command*&nbsp;[*argument*&nbsp;...]]]
 
 # DESCRIPTION
 

@@ -2,53 +2,38 @@
 .SH NAME
 tssh \- Highly OpenSSH\-compatible SSH client with extended features
 .SH SYNOPSIS
-.PP
-\f[B]tssh\f[R] [\f[B]\-h\f[R] | \f[B]\-\-help\f[R]]
-[\f[B]\-46AafgMNnsTtVvXxY\f[R]] [\f[B]\-c\f[R] \f[I]cipher_spec\f[R]]
-[\f[B]\-D\f[R] \f[I]bind_spec\f[R]]\&...
-.br
-\ \ \ \ \ \ \ [\f[B]\-F\f[R] \f[I]configfile\f[R]] [\f[B]\-i\f[R]
-\f[I]identity_file\f[R]]\&...
-[\f[B]\-J\f[R] \f[I]destination\f[R]] [\f[B]\-l\f[R]
-\f[I]login_name\f[R]]
-.br
-\ \ \ \ \ \ \ [\f[B]\-L\f[R] \f[I]forward_spec\f[R]]\&...
-[\f[B]\-O\f[R] \f[I]ctl_cmd\f[R]] [\f[B]\-o\f[R]
-\f[I]key=value\f[R]]\&...
-[\f[B]\-p\f[R] \f[I]port\f[R]]
-.br
-\ \ \ \ \ \ \ [\f[B]\-R\f[R] \f[I]forward_spec\f[R]]\&...
-[\f[B]\-S\f[R] \f[I]ctl_path\f[R]] [\f[B]\-W\f[R] \f[I]host:port\f[R]]
-[\f[B]\-\-attach\f[R]]
-.br
-\ \ \ \ \ \ \ [\f[B]\-\-client\f[R]] [\f[B]\-\-debug\f[R]]
-[\f[B]\-\-dns\f[R] \f[I]server\f[R]] [\f[B]\-\-download\-path\f[R]
-\f[I]path\f[R]]
-.br
-\ \ \ \ \ \ \ [\f[B]\-\-dragfile\f[R]] [\f[B]\-\-enc\-secret\f[R]]
-[\f[B]\-\-install\-path\f[R] \f[I]path\f[R]]
-[\f[B]\-\-install\-trzsz\f[R]]
-.br
-\ \ \ \ \ \ \ [\f[B]\-\-install\-tsshd\f[R]] [\f[B]\-\-kcp\f[R]]
-[\f[B]\-\-list\-hosts\f[R]] [\f[B]\-\-new\-host\f[R]]
-.br
-\ \ \ \ \ \ \ [\f[B]\-\-quic\f[R]] [\f[B]\-\-reconnect\f[R]]
+\f[B]tssh\f[R] [\f[B]\-h\f[R]\ |\ \f[B]\-\-help\f[R]]
+[\f[B]\-46AafgMNnsTtVvXxY\f[R]] [\f[B]\-c\f[R]\ \f[I]cipher_spec\f[R]]
+[\f[B]\-D\f[R]\ \f[I]bind_spec\f[R]]\&...
+[\f[B]\-F\f[R]\ \f[I]configfile\f[R]]
+[\f[B]\-i\f[R]\ \f[I]identity_file\f[R]]\&...
+[\f[B]\-J\f[R]\ \f[I]destination\f[R]]
+[\f[B]\-l\f[R]\ \f[I]login_name\f[R]]
+[\f[B]\-L\f[R]\ \f[I]forward_spec\f[R]]\&...
+[\f[B]\-O\f[R]\ \f[I]ctl_cmd\f[R]]
+[\f[B]\-o\f[R]\ \f[I]key=value\f[R]]\&...
+[\f[B]\-p\f[R]\ \f[I]port\f[R]]
+[\f[B]\-R\f[R]\ \f[I]forward_spec\f[R]]\&...
+[\f[B]\-S\f[R]\ \f[I]ctl_path\f[R]] [\f[B]\-W\f[R]\ \f[I]host:port\f[R]]
+[\f[B]\-\-attach\f[R]] [\f[B]\-\-client\f[R]] [\f[B]\-\-debug\f[R]]
+[\f[B]\-\-dns\f[R]\ \f[I]server\f[R]]
+[\f[B]\-\-download\-path\f[R]\ \f[I]path\f[R]] [\f[B]\-\-dragfile\f[R]]
+[\f[B]\-\-enc\-secret\f[R]]
+[\f[B]\-\-install\-path\f[R]\ \f[I]path\f[R]]
+[\f[B]\-\-install\-trzsz\f[R]] [\f[B]\-\-install\-tsshd\f[R]]
+[\f[B]\-\-kcp\f[R]] [\f[B]\-\-list\-hosts\f[R]]
+[\f[B]\-\-new\-host\f[R]] [\f[B]\-\-quic\f[R]] [\f[B]\-\-reconnect\f[R]]
 [\f[B]\-\-relay\f[R]] [\f[B]\-\-remove\-host\-key\f[R]]
-[\f[B]\-\-tcp\f[R]]
-.br
-\ \ \ \ \ \ \ [\f[B]\-\-tracelog\f[R]] [\f[B]\-\-trzsz\-bin\-path\f[R]
-\f[I]path\f[R]] [\f[B]\-\-trzsz\-version\f[R] \f[I]version\f[R]]
-.br
-\ \ \ \ \ \ \ [\f[B]\-\-tsshd\-bin\-path\f[R] \f[I]path\f[R]]
-[\f[B]\-\-tsshd\-path\f[R] \f[I]path\f[R]] [\f[B]\-\-tsshd\-port\f[R]
-\f[I]port\-spec\f[R]]
-.br
-\ \ \ \ \ \ \ [\f[B]\-\-tsshd\-version\f[R] \f[I]version\f[R]]
-[\f[B]\-\-udp\f[R]] [\f[B]\-\-upload\-file\f[R] \f[I]path\f[R]]\&...
+[\f[B]\-\-tcp\f[R]] [\f[B]\-\-tracelog\f[R]]
+[\f[B]\-\-trzsz\-bin\-path\f[R]\ \f[I]path\f[R]]
+[\f[B]\-\-trzsz\-version\f[R]\ \f[I]version\f[R]]
+[\f[B]\-\-tsshd\-bin\-path\f[R]\ \f[I]path\f[R]]
+[\f[B]\-\-tsshd\-path\f[R]\ \f[I]path\f[R]]
+[\f[B]\-\-tsshd\-port\f[R]\ \f[I]port\-spec\f[R]]
+[\f[B]\-\-tsshd\-version\f[R]\ \f[I]version\f[R]] [\f[B]\-\-udp\f[R]]
+[\f[B]\-\-upload\-file\f[R]\ \f[I]path\f[R]]\&...
 [\f[B]\-\-zmodem\f[R]]
-.br
-\ \ \ \ \ \ \ [\f[I]destination\f[R] [\f[I]command\f[R]
-[\f[I]argument\f[R] \&...]]]
+[\f[I]destination\f[R]\ [\f[I]command\f[R]\ [\f[I]argument\f[R]\ \&...]]]
 .SH DESCRIPTION
 \f[B]tssh\f[R] is an SSH client designed as a drop\-in replacement for
 the OpenSSH client.
