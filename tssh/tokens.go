@@ -163,7 +163,7 @@ func expandTokensForRegex(str string, param *sshParam, tokens string) (string, e
 }
 
 func expandTokensInternal(str string, param *sshParam, tokens string, captures map[string]string, escape, env bool) (string, error) {
-	if !strings.ContainsRune(str, '%') && !(env && strings.Contains(str, "${")) {
+	if !strings.ContainsRune(str, '%') && (!env || !strings.Contains(str, "${")) {
 		return str, nil
 	}
 	var buf strings.Builder

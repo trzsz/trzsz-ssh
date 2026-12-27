@@ -135,6 +135,10 @@ func TestParseForwardCfg_NormalTCP(t *testing.T) {
 	assertForwardCfg("/bind/socket \t localhost:9002", "/bind/socket", -1, "localhost", 9002)
 	assertForwardCfg("/bind_socket /forward_socket", "/bind_socket", -1, "/forward_socket", -1)
 	assertForwardCfg("/bind/socket \t /forward/socket", "/bind/socket", -1, "/forward/socket", -1)
+
+	t.Setenv("TSSH_TEST_BIND_SOCKET", "/tmp/bind.sock")
+	t.Setenv("TSSH_TEST_DEST_SOCKET", "/tmp/forward.sock")
+	assertForwardCfg("${TSSH_TEST_BIND_SOCKET} ${TSSH_TEST_DEST_SOCKET}", "/tmp/bind.sock", -1, "/tmp/forward.sock", -1)
 }
 
 func TestParseForwardCfg_InvalidTCP(t *testing.T) {
