@@ -1,6 +1,6 @@
 % TSSH(1)
 % Lonny Wong
-% December 26, 2026
+% December 27, 2026
 
 ---
 footer: tssh
@@ -15,10 +15,11 @@ tssh - Highly OpenSSH-compatible SSH client with extended features
 
 | **tssh** [**-h** | **\--help**] [**-46AafgMNnsTtVvXxY**] [**-c** *cipher_spec*] [**-D** *bind_spec*]...
 |        [**-F** *configfile*] [**-i** *identity_file*]... [**-J** *destination*] [**-l** *login_name*]
-|        [**-L** *forward_spec*]... [**-O** *ctl_cmd*] [**-o** *key=value*] [**-p** *port*] [**-R** *forward_spec*]...
-|        [**-S** *ctl_path*] [**-W** *host:port*] [**\--attach**] [**\--client**] [**\--debug**] [**\--dns** *server*]
-|        [**\--download-path** *path*] [**\--dragfile**] [**\--enc-secret**] [**\--install-path** *path*]
-|        [**\--install-trzsz**] [**\--install-tsshd**] [**\--kcp**] [**\--list-hosts**] [**\--new-host**]
+|        [**-L** *forward_spec*]... [**-O** *ctl_cmd*] [**-o** *key=value*]... [**-p** *port*]
+|        [**-R** *forward_spec*]... [**-S** *ctl_path*] [**-W** *host:port*] [**\--attach**]
+|        [**\--client**] [**\--debug**] [**\--dns** *server*] [**\--download-path** *path*]
+|        [**\--dragfile**] [**\--enc-secret**] [**\--install-path** *path*] [**\--install-trzsz**]
+|        [**\--install-tsshd**] [**\--kcp**] [**\--list-hosts**] [**\--new-host**]
 |        [**\--quic**] [**\--reconnect**] [**\--relay**] [**\--remove-host-key**] [**\--tcp**]
 |        [**\--tracelog**] [**\--trzsz-bin-path** *path*] [**\--trzsz-version** *version*]
 |        [**\--tsshd-bin-path** *path*] [**\--tsshd-path** *path*] [**\--tsshd-port** *port-spec*]
@@ -136,9 +137,20 @@ The positional arguments are:
     depend on the OpenSSH version.
 
 **-o** *key*=*value*
-:   Set an option in the format used by **ssh_config**(5). For example:
+:   Set an OpenSSH configuration option or a tssh-specific configuration
+    directive. OpenSSH options follow the syntax described in
+    **ssh_config**(5). See **CONFIGURATION** for tssh-specific directives.
+    The option argument may be separated from **-o** by a space or
+    attached directly to it. Both **key=value** and **key value** formats
+    are supported. Quote arguments containing spaces so the shell passes
+    each configuration option as a single argument.
+    This option may be specified more than once, with one configuration
+    option per occurrence. For example:
 
-    `tssh -o ProxyCommand="ssh proxy nc %h %p"`
+    ```sh
+    tssh -oUser=alice -o "Port 2222" example.org
+    tssh -o ProxyCommand="ssh proxy nc %h %p" example.org
+    ```
 
 **-p** *port*
 :   Connect to the remote host using the specified port.

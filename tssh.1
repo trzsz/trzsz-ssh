@@ -1,4 +1,4 @@
-.TH "TSSH" "1" "December 26, 2026" "tssh" "User Commands"
+.TH "TSSH" "1" "December 27, 2026" "tssh" "User Commands"
 .SH NAME
 tssh \- Highly OpenSSH\-compatible SSH client with extended features
 .SH SYNOPSIS
@@ -13,20 +13,23 @@ tssh \- Highly OpenSSH\-compatible SSH client with extended features
 \f[I]login_name\f[R]]
 .br
 \ \ \ \ \ \ \ [\f[B]\-L\f[R] \f[I]forward_spec\f[R]]\&...
-[\f[B]\-O\f[R] \f[I]ctl_cmd\f[R]] [\f[B]\-o\f[R] \f[I]key=value\f[R]]
-[\f[B]\-p\f[R] \f[I]port\f[R]] [\f[B]\-R\f[R]
-\f[I]forward_spec\f[R]]\&...
+[\f[B]\-O\f[R] \f[I]ctl_cmd\f[R]] [\f[B]\-o\f[R]
+\f[I]key=value\f[R]]\&...
+[\f[B]\-p\f[R] \f[I]port\f[R]]
 .br
-\ \ \ \ \ \ \ [\f[B]\-S\f[R] \f[I]ctl_path\f[R]] [\f[B]\-W\f[R]
-\f[I]host:port\f[R]] [\f[B]\-\-attach\f[R]] [\f[B]\-\-client\f[R]]
-[\f[B]\-\-debug\f[R]] [\f[B]\-\-dns\f[R] \f[I]server\f[R]]
+\ \ \ \ \ \ \ [\f[B]\-R\f[R] \f[I]forward_spec\f[R]]\&...
+[\f[B]\-S\f[R] \f[I]ctl_path\f[R]] [\f[B]\-W\f[R] \f[I]host:port\f[R]]
+[\f[B]\-\-attach\f[R]]
 .br
-\ \ \ \ \ \ \ [\f[B]\-\-download\-path\f[R] \f[I]path\f[R]]
-[\f[B]\-\-dragfile\f[R]] [\f[B]\-\-enc\-secret\f[R]]
+\ \ \ \ \ \ \ [\f[B]\-\-client\f[R]] [\f[B]\-\-debug\f[R]]
+[\f[B]\-\-dns\f[R] \f[I]server\f[R]] [\f[B]\-\-download\-path\f[R]
+\f[I]path\f[R]]
+.br
+\ \ \ \ \ \ \ [\f[B]\-\-dragfile\f[R]] [\f[B]\-\-enc\-secret\f[R]]
 [\f[B]\-\-install\-path\f[R] \f[I]path\f[R]]
+[\f[B]\-\-install\-trzsz\f[R]]
 .br
-\ \ \ \ \ \ \ [\f[B]\-\-install\-trzsz\f[R]]
-[\f[B]\-\-install\-tsshd\f[R]] [\f[B]\-\-kcp\f[R]]
+\ \ \ \ \ \ \ [\f[B]\-\-install\-tsshd\f[R]] [\f[B]\-\-kcp\f[R]]
 [\f[B]\-\-list\-hosts\f[R]] [\f[B]\-\-new\-host\f[R]]
 .br
 \ \ \ \ \ \ \ [\f[B]\-\-quic\f[R]] [\f[B]\-\-reconnect\f[R]]
@@ -168,10 +171,24 @@ Send a control command to a multiplexing master.
 The commands available depend on the OpenSSH version.
 .TP
 \f[B]\-o\f[R] \f[I]key\f[R]=\f[I]value\f[R]
-Set an option in the format used by \f[B]ssh_config\f[R](5).
+Set an OpenSSH configuration option or a tssh\-specific configuration
+directive.
+OpenSSH options follow the syntax described in \f[B]ssh_config\f[R](5).
+See \f[B]CONFIGURATION\f[R] for tssh\-specific directives.
+The option argument may be separated from \f[B]\-o\f[R] by a space or
+attached directly to it.
+Both \f[B]key=value\f[R] and \f[B]key value\f[R] formats are supported.
+Quote arguments containing spaces so the shell passes each configuration
+option as a single argument.
+This option may be specified more than once, with one configuration
+option per occurrence.
 For example:
 .RS
-\f[CR]tssh \-o ProxyCommand=\(dqssh proxy nc %h %p\(dq\f[R]
+.IP
+.EX
+tssh \-oUser=alice \-o \(dqPort 2222\(dq example.org
+tssh \-o ProxyCommand=\(dqssh proxy nc %h %p\(dq example.org
+.EE
 .RE
 .TP
 \f[B]\-p\f[R] \f[I]port\f[R]
