@@ -32,7 +32,6 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"os/user"
 	"strconv"
 	"strings"
 	"sync"
@@ -62,8 +61,6 @@ type sshParam struct {
 	command string
 	proxy   *proxyJump
 	udpMode udpModeType
-	ipv4    bool
-	ipv6    bool
 	// asUdpProxy indicates whether this proxy's next hop requires UDP.
 	asUdpProxy bool
 	// controlClient indicates whether the client connects to a local master through ControlPath.
@@ -74,19 +71,6 @@ type sshParam struct {
 	muxMasterPath string
 	// muxPersisted indicates that a background master was just started for ControlPersist.
 	muxPersisted bool
-}
-
-func (p *sshParam) setNetworkAddressFamily(conn net.Conn) {
-	remoteAddr := conn.RemoteAddr()
-	tcpAddr, ok := remoteAddr.(*net.TCPAddr)
-	if !ok {
-		return
-	}
-	if tcpAddr.IP.To4() != nil {
-		p.ipv4 = true
-	} else if tcpAddr.IP.To16() != nil {
-		p.ipv6 = true
-	}
 }
 
 func joinHostPort(host, port string) string {
@@ -200,15 +184,11 @@ func getSshParam(args *sshArgs, proxy bool) (*sshParam, error) {
 		if userName != "" {
 			param.user = userName
 		} else {
-			currentUser, err := user.Current()
+			localUser, err := getLocalUser()
 			if err != nil {
-				return nil, fmt.Errorf("get current user failed: %v", err)
+				return nil, err
 			}
-			userName = currentUser.Username
-			if idx := strings.LastIndexByte(userName, '\\'); idx >= 0 {
-				userName = userName[idx+1:]
-			}
-			param.user = userName
+			param.user = localUser
 		}
 	}
 
@@ -621,7 +601,6 @@ func connectViaProxyJump(param *sshParam, config *ssh.ClientConfig) (SshClient, 
 	if err != nil {
 		return nil, fmt.Errorf("proxy jump [%s] dial [%s] [%s] failed: %v", param.proxy.name, network, param.addr, err)
 	}
-	param.setNetworkAddressFamily(conn)
 	ncc, chans, reqs, err := ssh.NewClientConn(&connWithTimeout{conn, config.Timeout, true}, param.addr, config)
 	if err != nil {
 		_ = conn.Close()
@@ -641,7 +620,7 @@ func connectViaProxyCommand(param *sshParam, config *ssh.ClientConfig) (SshClien
 	if err != nil {
 		return nil, fmt.Errorf("proxy command [%s] exec failed: %v", cmd, err)
 	}
-	ncc, chans, reqs, err := ssh.NewClientConn(conn, param.addr, config)
+	ncc, chans, reqs, err := ssh.NewClientConn(&connWithTimeout{conn, config.Timeout, true}, param.addr, config)
 	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("proxy command [%s] new conn [%s] failed: %v", cmd, param.addr, err)
@@ -661,7 +640,6 @@ func connectDirectly(param *sshParam, config *ssh.ClientConfig) (SshClient, erro
 	if err != nil {
 		return nil, fmt.Errorf("login to [%s] dial [%s] [%s] failed: %v", param.args.Destination, network, param.addr, err)
 	}
-	param.setNetworkAddressFamily(conn)
 	ncc, chans, reqs, err := ssh.NewClientConn(&connWithTimeout{conn, config.Timeout, true}, param.addr, config)
 	if err != nil {
 		_ = conn.Close()
@@ -796,8 +774,9 @@ func startNativeControlMaster(param *sshParam, client SshClient) {
 }
 
 func keepAlive(sshConn *sshConnection) {
+	args := sshConn.param.args
 	serverAliveInterval := uint32(0)
-	if c := getOptionConfig(sshConn.param.args, "ServerAliveInterval"); c != "" {
+	if c := getOptionConfig(args, "ServerAliveInterval"); c != "" {
 		v, err := strconv.ParseUint(c, 10, 32)
 		if err != nil {
 			warning("ServerAliveInterval [%s] is invalid: %v", c, err)
@@ -806,12 +785,12 @@ func keepAlive(sshConn *sshConnection) {
 		}
 	}
 	if serverAliveInterval == 0 {
-		debug("no keep alive for [%s]", sshConn.param.args.Destination)
+		debug("no keep alive for [%s]", args.Destination)
 		return
 	}
 
 	serverAliveCountMax := uint32(3)
-	if c := getOptionConfig(sshConn.param.args, "ServerAliveCountMax"); c != "" {
+	if c := getOptionConfig(args, "ServerAliveCountMax"); c != "" {
 		v, err := strconv.ParseUint(c, 10, 32)
 		if err != nil {
 			warning("ServerAliveCountMax [%s] is invalid: %v", c, err)
@@ -820,11 +799,16 @@ func keepAlive(sshConn *sshConnection) {
 		}
 	}
 
+	alwaysKeepAlive := strings.EqualFold(getExOptionConfig(args, "ServerAliveAlways"), "yes")
+
+	debug("keep alive for [%s]: interval [%d], count max [%d], always [%v]",
+		args.Destination, serverAliveInterval, serverAliveCountMax, alwaysKeepAlive)
+
 	showRTT := strings.EqualFold(userConfig.setTerminalTitle, "rtt")
 
 	sendKeepAlive := func(idx int) {
 		if enableDebugLogging {
-			writeDebugLog(time.Now().UnixMilli(), sshConn.param.args.Destination, fmt.Sprintf("keep alive [%d] sending", idx))
+			writeDebugLog(time.Now().UnixMilli(), args.Destination, fmt.Sprintf("keep alive [%d] sending", idx))
 		}
 
 		beginMilli := time.Now().UnixMilli()
@@ -837,11 +821,11 @@ func keepAlive(sshConn *sshConnection) {
 		}
 
 		if showRTT {
-			setTerminalTitle(fmt.Sprintf("%s %dms", sshConn.param.args.Destination, time.Now().UnixMilli()-beginMilli))
+			setTerminalTitle(fmt.Sprintf("%s %dms", args.Destination, time.Now().UnixMilli()-beginMilli))
 		}
 
 		if enableDebugLogging {
-			writeDebugLog(time.Now().UnixMilli(), sshConn.param.args.Destination, fmt.Sprintf("keep alive [%d] success", idx))
+			writeDebugLog(time.Now().UnixMilli(), args.Destination, fmt.Sprintf("keep alive [%d] success", idx))
 		}
 	}
 
@@ -849,8 +833,52 @@ func keepAlive(sshConn *sshConnection) {
 		lastServerAliveTime.Store(time.Now().UnixMilli())
 		concurrent := make(chan struct{}, 2) // do not close to prevent writing after closing
 		aliveTimeout := int64(serverAliveInterval) * int64(serverAliveCountMax) * 1000
-		intervalTime := int64(serverAliveInterval)*1000 - 300 // send keep alive a little earlier
 
+		sendAsync := func(idx int) {
+			select {
+			case concurrent <- struct{}{}:
+				go func() {
+					sendKeepAlive(idx)
+					<-concurrent
+				}()
+			default:
+				debug("keep alive [%d] dropped (concurrent limit)", idx)
+			}
+		}
+
+		checkAliveTimeout := func() bool {
+			if aliveTimeout <= 0 || time.Now().UnixMilli()-lastServerAliveTime.Load() <= aliveTimeout {
+				return false
+			}
+
+			sshConn.forceExit(kExitCodeKeepAlive, fmt.Sprintf(
+				"keep-alive timeout [%ds], ServerAliveInterval [%d], ServerAliveCountMax [%d]",
+				aliveTimeout/1000, serverAliveInterval, serverAliveCountMax))
+			return true
+		}
+
+		if alwaysKeepAlive {
+			// Send a keep alive every interval even when server data keeps arriving,
+			// so middleboxes that only track client-to-server traffic do not consider
+			// the connection idle.
+			ticker := time.NewTicker(time.Duration(serverAliveInterval) * time.Second)
+			defer ticker.Stop()
+
+			n := 0
+			for range ticker.C {
+				if checkAliveTimeout() {
+					return
+				}
+
+				n++
+				sendAsync(n)
+			}
+			return
+		}
+
+		// Same as OpenSSH: only send a keep alive when no data has been received
+		// from the server for the configured interval.
+		intervalTime := int64(serverAliveInterval)*1000 - 300 // send keep alive a little earlier
 		for {
 			sleepTime := lastServerAliveTime.Load() + intervalTime - time.Now().UnixMilli()
 			if sleepTime > 0 {
@@ -870,24 +898,13 @@ func keepAlive(sshConn *sshConnection) {
 					break
 				}
 
-				if aliveTimeout > 0 && time.Now().UnixMilli()-lastServerAliveTime.Load() > aliveTimeout {
+				if checkAliveTimeout() {
 					ticker.Stop()
-					sshConn.forceExit(kExitCodeKeepAlive, fmt.Sprintf(
-						"keep-alive timeout [%ds], ServerAliveInterval [%d], ServerAliveCountMax [%d]",
-						aliveTimeout/1000, serverAliveInterval, serverAliveCountMax))
 					return
 				}
 
 				n++
-				select {
-				case concurrent <- struct{}{}:
-					go func() {
-						sendKeepAlive(n)
-						<-concurrent
-					}()
-				default:
-					debug("keep alive [%d] dropped (concurrent limit)", n)
-				}
+				sendAsync(n)
 			}
 		}
 	}()

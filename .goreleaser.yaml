@@ -61,6 +61,11 @@ nfpms:
     builds:
       - tssh
     section: net
+    contents:
+      - src: tssh.1
+        dst: /usr/share/man/man1/tssh.1
+        file_info:
+          mode: 0644
     file_name_template: >-
       {{ .ProjectName }}_
       {{- .Version }}_

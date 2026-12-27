@@ -28,7 +28,9 @@ import (
 	"crypto/sha1"
 	"fmt"
 	"os"
+	"os/user"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -84,6 +86,28 @@ var getHostname = func() string {
 	return hostname
 }
 
+// getLocalUser returns the name of the local user, without the domain on Windows.
+func getLocalUser() (string, error) {
+	currentUser, err := user.Current()
+	if err != nil {
+		return "", fmt.Errorf("get current user failed: %v", err)
+	}
+	userName := currentUser.Username
+	if idx := strings.LastIndexByte(userName, '\\'); idx >= 0 {
+		userName = userName[idx+1:]
+	}
+	return userName, nil
+}
+
+// getLocalUserID returns the ID of the local user.
+func getLocalUserID() string {
+	if uid := os.Getuid(); uid >= 0 {
+		return strconv.Itoa(uid)
+	}
+	// Windows has no numeric user ID, OpenSSH for Windows always uses 1.
+	return "1"
+}
+
 // supportsTokenJ reports whether the local OpenSSH client supports the %j token.
 // If the version cannot be determined, assume support to avoid unnecessarily
 // restricting token expansion.
@@ -118,22 +142,28 @@ func jumpHostOf(spec string) string {
 }
 
 func expandTokens(str string, param *sshParam, tokens string) (string, error) {
-	return expandTokensInternal(str, param, tokens, nil, false)
+	return expandTokensInternal(str, param, tokens, nil, false, false)
+}
+
+// expandTokensAndEnv expands ssh tokens and ${NAME} environment variables, for
+// the path options in which OpenSSH supports both.
+func expandTokensAndEnv(str string, param *sshParam, tokens string) (string, error) {
+	return expandTokensInternal(str, param, tokens, nil, false, true)
 }
 
 func expandTokensWithCaptures(str string, param *sshParam, tokens string, captures map[string]string) (string, error) {
-	return expandTokensInternal(str, param, tokens, captures, false)
+	return expandTokensInternal(str, param, tokens, captures, false, false)
 }
 
 // expandTokensForRegex expands ssh tokens into literal text for a regular
 // expression: expanded values are escaped with regexp.QuoteMeta so that
 // characters like '.' in an IP address do not act as metacharacters.
 func expandTokensForRegex(str string, param *sshParam, tokens string) (string, error) {
-	return expandTokensInternal(str, param, tokens, nil, true)
+	return expandTokensInternal(str, param, tokens, nil, true, false)
 }
 
-func expandTokensInternal(str string, param *sshParam, tokens string, captures map[string]string, escape bool) (string, error) {
-	if !strings.ContainsRune(str, '%') {
+func expandTokensInternal(str string, param *sshParam, tokens string, captures map[string]string, escape, env bool) (string, error) {
+	if !strings.ContainsRune(str, '%') && (!env || !strings.Contains(str, "${")) {
 		return str, nil
 	}
 	var buf strings.Builder
@@ -146,6 +176,26 @@ func expandTokensInternal(str string, param *sshParam, tokens string, captures m
 	runes := []rune(str)
 	for i := 0; i < len(runes); i++ {
 		c := runes[i]
+		if env && c == '$' && i+1 < len(runes) && runes[i+1] == '{' {
+			j := i + 2
+			for j < len(runes) && runes[j] != '}' {
+				j++
+			}
+			if j >= len(runes) {
+				return "", fmt.Errorf("environment variable [%s] in [%s] is not closed", string(runes[i:]), str)
+			}
+			name := string(runes[i+2 : j])
+			if name == "" {
+				return "", fmt.Errorf("environment variable name [${}] in [%s] is empty", str)
+			}
+			value, ok := os.LookupEnv(name)
+			if !ok {
+				return "", fmt.Errorf("environment variable [${%s}] in [%s] is not set", name, str)
+			}
+			writeValue(value)
+			i = j
+			continue
+		}
 		if c != '%' {
 			buf.WriteRune(c)
 			continue
@@ -219,6 +269,16 @@ func expandTokensInternal(str string, param *sshParam, tokens string, captures m
 				hostname = hostname[:idx]
 			}
 			writeValue(hostname)
+		case 'd':
+			writeValue(userHomeDir)
+		case 'i':
+			writeValue(getLocalUserID())
+		case 'u':
+			localUser, err := getLocalUser()
+			if err != nil {
+				return "", err
+			}
+			writeValue(localUser)
 		case 'j':
 			if len(param.proxies) > 0 {
 				if !supportsTokenJ() {
