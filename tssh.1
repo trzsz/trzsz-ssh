@@ -1,24 +1,25 @@
-.TH "TSSH" "1" "December 27, 2026" "tssh" "User Commands"
+.TH "TSSH" "1" "January 1, 2027" "tssh" "User Commands"
 .SH NAME
 tssh \- Highly OpenSSH\-compatible SSH client with extended features
 .SH SYNOPSIS
 \f[B]tssh\f[R] [\f[B]\-h\f[R]\ |\ \f[B]\-\-help\f[R]]
-[\f[B]\-46AafgMNnsTtVvXxY\f[R]] [\f[B]\-c\f[R]\ \f[I]cipher_spec\f[R]]
+[\f[B]\-46AafGgMNnsTtVvXxY\f[R]] [\f[B]\-c\f[R]\ \f[I]cipher_spec\f[R]]
 [\f[B]\-D\f[R]\ \f[I]bind_spec\f[R]]\&...
-[\f[B]\-F\f[R]\ \f[I]configfile\f[R]]
+[\f[B]\-e\f[R]\ \f[I]escape_char\f[R]]
+[\f[B]\-F\f[R]\ \f[I]config_file\f[R]]
 [\f[B]\-i\f[R]\ \f[I]identity_file\f[R]]\&...
 [\f[B]\-J\f[R]\ \f[I]destination\f[R]]
-[\f[B]\-l\f[R]\ \f[I]login_name\f[R]]
 [\f[B]\-L\f[R]\ \f[I]forward_spec\f[R]]\&...
-[\f[B]\-O\f[R]\ \f[I]ctl_cmd\f[R]]
+[\f[B]\-l\f[R]\ \f[I]login_name\f[R]] [\f[B]\-O\f[R]\ \f[I]ctl_cmd\f[R]]
 [\f[B]\-o\f[R]\ \f[I]key=value\f[R]]\&...
 [\f[B]\-p\f[R]\ \f[I]port\f[R]]
 [\f[B]\-R\f[R]\ \f[I]forward_spec\f[R]]\&...
 [\f[B]\-S\f[R]\ \f[I]ctl_path\f[R]] [\f[B]\-W\f[R]\ \f[I]host:port\f[R]]
 [\f[B]\-\-attach\f[R]] [\f[B]\-\-client\f[R]] [\f[B]\-\-debug\f[R]]
+[\f[B]\-\-debug\-file\f[R]\ \f[I]path\f[R]]
 [\f[B]\-\-dns\f[R]\ \f[I]server\f[R]]
 [\f[B]\-\-download\-path\f[R]\ \f[I]path\f[R]] [\f[B]\-\-dragfile\f[R]]
-[\f[B]\-\-enc\-secret\f[R]]
+[\f[B]\-\-enc\-secret\f[R]] [\f[B]\-\-ex\-config\f[R]\ \f[I]path\f[R]]
 [\f[B]\-\-install\-path\f[R]\ \f[I]path\f[R]]
 [\f[B]\-\-install\-trzsz\f[R]] [\f[B]\-\-install\-tsshd\f[R]]
 [\f[B]\-\-kcp\f[R]] [\f[B]\-\-list\-hosts\f[R]]
@@ -100,7 +101,11 @@ Unix\-domain socket.
 The TCP form is \f[B][bind_addr:]port\f[R].
 This option may be specified more than once.
 .TP
-\f[B]\-F\f[R] \f[I]configfile\f[R]
+\f[B]\-e\f[R] \f[I]escape_char\f[R]
+Set the console escape character.
+The default is \f[B]\(ti\f[R].
+.TP
+\f[B]\-F\f[R] \f[I]config_file\f[R]
 Use an alternative per\-user SSH configuration file instead of the
 default.
 This command\-line option takes precedence over \f[B]ConfigPath\f[R] in
@@ -109,6 +114,9 @@ the tssh configuration file.
 \f[B]\-f\f[R]
 Run \f[B]tssh\f[R] in the background.
 This option implies \f[B]\-n\f[R].
+.TP
+\f[B]\-G\f[R]
+Show the host configuration and exit.
 .TP
 \f[B]\-g\f[R]
 Allow remote hosts to connect to locally forwarded ports.
@@ -141,7 +149,7 @@ This option may be specified more than once.
 Log in to the remote machine using the specified user name.
 .TP
 \f[B]\-M\f[R]
-Enable master mode for connection multiplexing.
+Enable master mode for connection sharing.
 .TP
 \f[B]\-N\f[R]
 Do not execute a remote command.
@@ -152,8 +160,10 @@ Do not read from standard input.
 .TP
 \f[B]\-O\f[R] \f[I]ctl_cmd\f[R]
 Send a control command to a multiplexing master.
-\f[B]tssh\f[R] supports all control command words supported by OpenSSH.
-The commands available depend on the OpenSSH version.
+For TCP masters, \f[B]tssh\f[R] supports the same control commands as
+OpenSSH.
+UDP masters support \f[B]check\f[R], \f[B]exit\f[R], \f[B]stop\f[R],
+\f[B]forward\f[R], and \f[B]cancel\f[R].
 .TP
 \f[B]\-o\f[R] \f[I]key\f[R]=\f[I]value\f[R]
 Set an OpenSSH configuration option or a tssh\-specific configuration
@@ -200,23 +210,28 @@ Specify the control socket path for connection multiplexing.
 .TP
 \f[B]\-s\f[R]
 Request invocation of a remote subsystem.
+The subsystem name must be specified as the remote command.
+This option cannot be combined with \f[B]\-N\f[R] or \f[B]\-W\f[R].
 .TP
 \f[B]\-T\f[R]
 Disable pseudo\-terminal allocation.
 .TP
 \f[B]\-t\f[R]
-Force pseudo\-terminal allocation.
-.TP
-\f[B]\-v\f[R]
-Show the short version number and exit.
+Request pseudo\-terminal allocation.
 .TP
 \f[B]\-V\f[R]
 Show detailed version information and exit.
+.TP
+\f[B]\-v\f[R]
+Show the short version number and exit.
 .TP
 \f[B]\-W\f[R] \f[I]host\f[R]:\f[I]port\f[R]
 Forward standard input and standard output to the specified host and
 port on the remote side.
 This is commonly used with \f[B]ProxyCommand\f[R].
+This option sets \f[B]ClearAllForwardings\f[R] to \f[B]yes\f[R] unless
+\f[B]ClearAllForwardings\f[R] is explicitly set with \f[B]\-o\f[R] on
+the command line.
 .TP
 \f[B]\-X\f[R]
 Enable untrusted X11 forwarding.
@@ -228,9 +243,6 @@ Disable X11 forwarding.
 Enable trusted X11 forwarding.
 .SS tssh\-specific options
 .TP
-\f[B]\-h\f[R], \f[B]\-\-help\f[R]
-Show help and exit.
-.TP
 \f[B]\-\-attach\f[R]
 Attach to an existing UDP session.
 This option implies \f[CR]\-\-udp\f[R].
@@ -241,6 +253,10 @@ Force the trzsz process on a jump host to run in client mode.
 \f[B]\-\-debug\f[R]
 Enable verbose debugging output, equivalent to the verbosity of OpenSSH
 \f[B]\-vvv\f[R].
+.TP
+\f[B]\-\-debug\-file\f[R] \f[I]path\f[R]
+Write debug logs to the specified file.
+This option also enables \f[B]\-\-debug\f[R].
 .TP
 \f[B]\-\-dns\f[R] \f[CR][udp://|tcp://]host[:port]\f[R]
 Use the specified DNS server instead of the system resolver.
@@ -261,6 +277,12 @@ to the remote host.
 Obfuscate a secret for use in the tssh configuration.
 This is not secure encryption and must not be used as a substitute for
 protecting the configuration file and its contents.
+.TP
+\f[B]\-\-ex\-config\f[R] \f[I]path\f[R]
+Use an alternative tssh extended configuration file.
+.TP
+\f[B]\-h\f[R], \f[B]\-\-help\f[R]
+Show help and exit.
 .TP
 \f[B]\-\-install\-path\f[R] \f[I]path\f[R]
 Set the remote installation directory used by
@@ -396,6 +418,8 @@ The \f[B]\-F\f[R] command\-line option takes precedence.
 \f[B]ExConfigPath\f[R]
 Path to the tssh extended configuration file.
 The default is \f[B]\(ti/.ssh/password\f[R].
+The \f[B]\(enex\-config\f[R] command\-line option selects an alternative
+file.
 See \f[B]FILES\f[R] for its scope and precedence.
 .TP
 \f[B]UseOpenSSHConfig\f[R]
@@ -528,8 +552,10 @@ configuration files and any commands that retrieve secrets.
 \f[B]Expect\f[R] and \f[B]CtrlExpect\f[R] directives automate responses
 to interactive prompts.
 The \f[B]CtrlExpect\f[R] family has the same directives with a
-\f[B]Ctrl\f[R] prefix and is used when the connection is handled by a
-multiplexing control master.
+\f[B]Ctrl\f[R] prefix and is used to handle authentication prompts while
+a new OpenSSH control master is logging in.
+This applies in non\-UDP mode when \f[B]ControlMasterBackend\f[R] is set
+to \f[B]openssh\f[R].
 The \f[B]N\f[R] suffix is the one\-based interaction step number.
 .IP \(bu 2
 \f[B]ExpectCount\f[R]: Number of prompt/response steps.
@@ -661,10 +687,29 @@ Do not specify options that select the socket, login shell, display,
 client, or server mode; \f[B]tssh\f[R] supplies those itself.
 .SS Other
 .TP
+\f[B]ConsoleEscapeTime\f[R]
+Number of seconds within which the \f[B]\(ti\f[R] escape character must
+be entered after pressing Enter to open the tssh console.
+The default is \f[B]1\f[R] second; set to \f[B]0\f[R] to disable the
+console shortcut.
+.TP
+\f[B]ControlMasterBackend\f[R]
+Select the program that provides a newly created control master in
+non\-UDP mode.
+The default is \f[B]tssh\f[R].
+Set this directive to \f[B]openssh\f[R] to use a separate OpenSSH
+process.
+This setting affects only newly created masters and does not replace an
+existing master.
+.TP
 \f[B]DnsSrvName\f[R]
 Resolve the specified DNS SRV name to obtain the connection hostname and
 port.
 The SRV lookup uses the SSH service record \f[CR]_ssh._tcp\f[R].
+.TP
+\f[B]EnableOSC52\f[R]
+Set to \f[B]yes\f[R] to allow remote applications to update the local
+clipboard using OSC 52 escape sequences.
 .TP
 \f[B]ServerAliveAlways\f[R]
 Set to \f[B]yes\f[R] to send a keep\-alive request at every
@@ -672,16 +717,6 @@ Set to \f[B]yes\f[R] to send a keep\-alive request at every
 from the server.
 By default, keep\-alives follow the standard OpenSSH behavior and are
 sent only after a period with no received data.
-.TP
-\f[B]ConsoleEscapeTime\f[R]
-Number of seconds within which the \f[B]\(ti\f[R] escape character must
-be entered after pressing Enter to open the tssh console.
-The default is \f[B]1\f[R] second; set to \f[B]0\f[R] to disable the
-console shortcut.
-.TP
-\f[B]EnableOSC52\f[R]
-Set to \f[B]yes\f[R] to allow remote applications to update the local
-clipboard using OSC 52 escape sequences.
 .SH UDP MODE
 UDP mode uses \f[B]tsshd\f[R] on the remote host.
 Enable it with \f[CR]\-\-udp\f[R], \f[CR]\-\-quic\f[R],
@@ -783,20 +818,102 @@ made attachable for later logins.
 \f[B]UdpSessionName\f[R] selects the session name: if a session with
 that name exists, \f[B]tssh\f[R] attaches to it; otherwise, a new
 session with that name is created.
+.SH CONNECTION MULTIPLEXING
+Connection multiplexing allows multiple sessions to share a master
+connection.
+Use \f[B]\-M\f[R] and \f[B]\-S\f[R] to start a master explicitly, or
+configure \f[B]ControlMaster auto\f[R] and \f[B]ControlPath\f[R] in the
+SSH configuration to create and reuse a master automatically.
+The transport mode used when creating a new master determines whether it
+is a UDP or non\-UDP master.
+UDP masters are provided by \f[B]tssh\f[R].
+For newly created non\-UDP masters, \f[B]ControlMasterBackend\f[R]
+determines whether \f[B]tssh\f[R] or OpenSSH provides the master.
+Configure \f[B]ControlPersist\f[R] to keep the master running after the
+initial client exits, allowing subsequent connections to reuse it.
 .SS UDP multiplexing
 In UDP mode, \f[B]tssh\f[R] provides its own connection multiplexing.
-The first connection can run as a master with \f[B]\-M\f[R] and
-\f[B]\-S\f[R]; later \f[B]tssh\f[R] connections can reuse that UDP
-connection.
-OpenSSH clients, including \f[B]ssh\f[R], \f[B]scp\f[R], and
-\f[B]rsync\f[R], cannot connect to a UDP master.
-\f[B]ControlPersist\f[R] is not supported in UDP mode.
-Through a UDP control socket, X11 forwarding, SSH agent forwarding, and
-UDP port forwarding are not supported.
-A remote forwarding request that asks the server to allocate the
-listening port automatically (port \f[B]0\f[R]) is not supported through
-the UDP control socket.
-.SS UDP port forwarding
+Use \f[B]\-M\f[R] and \f[B]\-S\f[R] to start a master explicitly, or
+configure \f[B]ControlMaster auto\f[R] and \f[B]ControlPath\f[R] to
+create a master on the first login and reuse it for later connections.
+.PP
+When a \f[B]tssh\f[R] client creates a master on its first login in UDP
+mode, either explicitly with \f[B]\-M\f[R] or automatically through
+\f[B]ControlMaster auto\f[R] and \f[B]ControlPath\f[R], it establishes
+an SSH connection and starts one \f[B]tsshd\f[R] process on the
+destination host.
+The master then handles subsequent \f[B]tssh\f[R] and OpenSSH clients,
+including \f[B]ssh\f[R], \f[B]scp\f[R], and \f[B]rsync\f[R], that use
+the same \f[B]ControlPath\f[R].
+These clients share that \f[B]tsshd\f[R] process and UDP connection, so
+they do not need another SSH login or another \f[B]tsshd\f[R] process.
+Passenger mode is used by default: clients pass the file descriptors
+needed for each session to the master, which handles the session.
+OpenSSH clients can also use the features of \f[B]tssh\f[R]\(cqs UDP
+mode through this master.
+.PP
+If the \f[B]ControlPath\f[R] is already occupied by an OpenSSH master, a
+UDP\-mode \f[B]tssh\f[R] client can reuse the OpenSSH master\(cqs SSH
+connection to start \f[B]tsshd\f[R] on the remote host.
+However, the OpenSSH master does not manage or share that
+\f[B]tsshd\f[R] process or its UDP connection.
+Each UDP\-mode \f[B]tssh\f[R] session starts its own \f[B]tsshd\f[R]
+process and uses its own UDP connection.
+.PP
+If the \f[B]ControlPath\f[R] is already occupied by a \f[B]tssh\f[R]
+master created by a login in non\-UDP mode, a UDP\-mode \f[B]tssh\f[R]
+client can reuse that master\(cqs SSH connection to start
+\f[B]tsshd\f[R] on the remote host.
+However, the existing master does not become a UDP master and does not
+manage or share that \f[B]tsshd\f[R] process or its UDP connection.
+Each UDP\-mode \f[B]tssh\f[R] session starts its own \f[B]tsshd\f[R]
+process and uses its own UDP connection.
+.PP
+When a UDP\-mode session reuses a non\-UDP master through a jump host,
+whether an OpenSSH master or a \f[B]tssh\f[R] master created in non\-UDP
+mode, \f[B]tssh\f[R] starts an additional \f[B]tsshd\f[R] process on the
+jump host to forward UDP traffic to the destination host.
+This additional process is not needed when the session reuses a
+UDP\-mode \f[B]tssh\f[R] master.
+.PP
+For example, start a UDP master and use it from both \f[B]tssh\f[R] and
+OpenSSH:
+.IP
+.EX
+tssh \-\-udp \-M \-S \(ti/.ssh/ctl\-%C host
+tssh \-S \(ti/.ssh/ctl\-%C host
+ssh \-S \(ti/.ssh/ctl\-%C host
+tssh \-O check \-S \(ti/.ssh/ctl\-%C host
+.EE
+.SS TCP multiplexing
+When a new master is needed for a TCP connection and the
+\f[B]ControlPath\f[R] is not already in use, \f[B]tssh\f[R] provides the
+master by default unless \f[B]ControlMasterBackend\f[R] is set to
+\f[B]openssh\f[R].
+Subsequent \f[B]tssh\f[R] and OpenSSH clients can reuse the connection
+through the same \f[B]ControlPath\f[R].
+The \f[B]tssh\f[R] master creates sessions and handles the
+tssh\-specific features it supports within the master process, so both
+\f[B]tssh\f[R] and OpenSSH clients can use those features through the
+shared master.
+.PP
+If the \f[B]ControlPath\f[R] is already occupied by an OpenSSH master,
+\f[B]tssh\f[R] reuses its existing SSH connection without performing
+another SSH login.
+For sessions that do not use tssh\-specific features, \f[B]tssh\f[R]
+uses Passenger mode and lets the OpenSSH master handle the session.
+For sessions that use tssh\-specific features, such as trzsz file
+transfer, \f[B]tssh\f[R] uses Proxy mode: the OpenSSH master provides
+the SSH transport channel, while the \f[B]tssh\f[R] client establishes
+and handles the session itself.
+.PP
+To use OpenSSH instead of \f[B]tssh\f[R] for a newly created master, set
+\f[B]ControlMasterBackend\f[R] to \f[B]openssh\f[R] in non\-UDP mode.
+\f[B]tssh\f[R] then starts a separate OpenSSH process as the master.
+The resulting master can be used like an existing OpenSSH master.
+\f[B]ControlMasterBackend\f[R] affects only newly created masters and
+does not replace an existing master.
+.SH UDP PORT FORWARDING
 UDP port forwarding is available only when \f[B]tssh\f[R] is running in
 UDP mode.
 The \f[B]\-L\f[R] and \f[B]\-R\f[R] command\-line options accept UDP
@@ -851,7 +968,7 @@ It can contain both OpenSSH options and tssh\-specific directives.
 .TP
 \f[B]\(ti/.ssh/password\f[R]
 Default tssh extended configuration file, configurable with
-\f[B]ExConfigPath\f[R].
+\f[B]ExConfigPath\f[R] or \f[B]\(enex\-config\f[R].
 This file is not a general\-purpose OpenSSH configuration file; ordinary
 SSH settings such as \f[B]HostName\f[R], \f[B]User\f[R], and
 \f[B]Port\f[R] are not read from it.

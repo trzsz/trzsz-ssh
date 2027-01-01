@@ -63,6 +63,7 @@ var stdinFallbackBuf []byte
 var stdinFallbackMu sync.Mutex
 
 type teaStdinReader struct {
+	reader     io.Reader
 	fallbackFn func([]byte)
 	cancelled  atomic.Bool
 }
@@ -81,7 +82,7 @@ func (r *teaStdinReader) Read(p []byte) (int, error) {
 		return n, nil
 	}
 
-	n, err := os.Stdin.Read(p)
+	n, err := r.reader.Read(p)
 
 	if n > 0 && r.cancelled.Load() {
 		if r.fallbackFn != nil {
@@ -95,18 +96,20 @@ func (r *teaStdinReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func newTeaOptions(fallbackFn func([]byte)) ([]tea.ProgramOption, func()) {
+func newTeaOptions(input io.Reader, fallbackFn func([]byte)) ([]tea.ProgramOption, func()) {
 	if !isRunningOnOldWindows.Load() {
-		return []tea.ProgramOption{tea.WithInput(os.Stdin)}, func() {}
+		return []tea.ProgramOption{tea.WithInput(input)}, func() {}
 	}
 
-	width, height, err := getTerminalSize()
-	if err != nil {
+	// This fallback is only used on legacy Windows environments where native terminal handling is unavailable.
+	width, height := 80, 40
+	if w, h, err := getTerminalSize(); err != nil {
 		warning("get terminal size failed: %v", err)
-		width, height = 80, 40
+	} else {
+		width, height = w, h
 	}
 
-	trr := &teaStdinReader{fallbackFn: fallbackFn}
+	trr := &teaStdinReader{reader: input, fallbackFn: fallbackFn}
 	return []tea.ProgramOption{
 		tea.WithInput(trr),
 		tea.WithWindowSize(width, height),
@@ -271,7 +274,7 @@ func (m *textInputModel) getValue() string {
 }
 
 func promptTextInput(promptLabel, defaultValue, helpMessage string, validator *inputValidator) string {
-	teaOpts, cancelReader := newTeaOptions(nil)
+	teaOpts, cancelReader := newTeaOptions(os.Stdin, nil)
 	defer cancelReader()
 
 	textInput := textinput.New()
@@ -414,7 +417,7 @@ func (m *passwordModel) View() tea.View {
 }
 
 func promptPassword(promptLabel, helpMessage string, validator *inputValidator) string {
-	teaOpts, cancelReader := newTeaOptions(nil)
+	teaOpts, cancelReader := newTeaOptions(os.Stdin, nil)
 	defer cancelReader()
 
 	m, err := tea.NewProgram(&passwordModel{
@@ -495,7 +498,7 @@ func (m *listModel) View() tea.View {
 }
 
 func promptList(promptLabel, helpMessage string, listItems []string) string {
-	teaOpts, cancelReader := newTeaOptions(nil)
+	teaOpts, cancelReader := newTeaOptions(os.Stdin, nil)
 	defer cancelReader()
 
 	m, err := tea.NewProgram(&listModel{
@@ -542,8 +545,11 @@ func execLocalTools(args *sshArgs) (int, bool) {
 	}
 }
 
-// execRemoteTools execute remote tools if necessary
-func execRemoteTools(sshConn *sshConnection) (int, bool) {
+// execRemoteTools handles operations that need to be performed on the remote server.
+//
+// Keep the passenger-mode restrictions in sync with muxPassengerEligible.
+// For example, installing trzsz or tsshd requires multiple SSH sessions.
+func execRemoteTools(sshConn *sshConnection) {
 	args := sshConn.param.args
 	if args.InstallTrzsz {
 		execInstallTrzsz(args, sshConn.client)
@@ -551,9 +557,4 @@ func execRemoteTools(sshConn *sshConnection) (int, bool) {
 	if args.InstallTsshd {
 		execInstallTsshd(args, sshConn.client)
 	}
-	if len(args.UploadFile.values) > 0 {
-		code := execTrzUpload(sshConn)
-		return code, true
-	}
-	return 0, false
 }

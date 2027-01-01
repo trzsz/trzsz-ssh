@@ -30,297 +30,369 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestParseBindCfg(t *testing.T) {
+func TestCollectForwardSpecs(t *testing.T) {
 	assert := assert.New(t)
-	assertBindCfgNil := func(arg string, addr *string, port int) {
+	defer disableWarningForTest()()
+	defer setUserConfigForTest(&tsshConfig{})()
+
+	cmdDynamic, err := parseDynFwdSpec("1080")
+	assert.Nil(err)
+	cmdLocal, err := parseForwardArg(kForwardLocal, "8000:localhost:9000")
+	assert.Nil(err)
+	cmdRemote, err := parseForwardArg(kForwardRemote, "udp://8001:localhost:9001")
+	assert.Nil(err)
+
+	args := &sshArgs{Destination: "myhost"}
+	args.DynamicForward.specs = []*forwardSpec{cmdDynamic}
+	args.LocalForward.specs = []*forwardSpec{cmdLocal}
+	args.RemoteForward.specs = []*forwardSpec{cmdRemote}
+	args.Option.options = map[string][]string{
+		"dynamicforward": {"1081", "invalid:dynamic:forward"},
+		"localforward":   {"8002 localhost:9002", "invalid local forward"},
+		"remoteforward":  {"8003 localhost:9003", "invalid remote forward"},
+	}
+	param, err := getSshParam(args, false)
+	assert.Nil(err)
+
+	// command line only
+	specs := collectForwardSpecs(param, true)
+	assert.Equal([]*forwardSpec{cmdDynamic, cmdLocal, cmdRemote}, specs)
+
+	// command line and config, invalid config entries are skipped
+	specs = collectForwardSpecs(param, false)
+	cfgDynamic, err := parseDynFwdSpec("1081")
+	assert.Nil(err)
+	cfgLocal, err := parseForwardCfg(param, kForwardLocal, false, "8002 localhost:9002")
+	assert.Nil(err)
+	cfgRemote, err := parseForwardCfg(param, kForwardRemote, false, "8003 localhost:9003")
+	assert.Nil(err)
+	assert.Equal([]*forwardSpec{cmdDynamic, cmdLocal, cmdRemote, cfgDynamic, cfgLocal, cfgRemote}, specs)
+	assert.True(cmdRemote.udp)
+	assert.False(cfgRemote.udp)
+
+	// the command line slices are not modified
+	assert.Equal([]*forwardSpec{cmdDynamic}, args.DynamicForward.specs)
+	assert.Equal([]*forwardSpec{cmdLocal}, args.LocalForward.specs)
+	assert.Equal([]*forwardSpec{cmdRemote}, args.RemoteForward.specs)
+
+	// nothing configured
+	assert.Nil(collectForwardSpecs(&sshParam{args: &sshArgs{}}, false))
+}
+
+func TestParseDynFwdSpec(t *testing.T) {
+	assert := assert.New(t)
+	assertDynFwdSpec := func(arg, bindAddr string, bindPort int) {
 		t.Helper()
-		cfg, err := parseBindCfg(arg)
+		spec, err := parseDynFwdSpec(arg)
 		assert.Nil(err)
-		assert.Equal(&bindCfg{arg, addr, port}, cfg)
+		assert.Equal(&forwardSpec{
+			typ:      kForwardDynamic,
+			bindAddr: bindAddr,
+			bindPort: bindPort,
+		}, spec)
 	}
-	assertBindCfg := func(arg string, addr string, port int) {
+
+	assertDynFwdSpec("8000", "", 8000)
+	assertDynFwdSpec("9000", "", 9000)
+	assertDynFwdSpec(":8000", "*", 8000)
+	assertDynFwdSpec("*:8001", "*", 8001)
+
+	assertDynFwdSpec("0.0.0.0:8001", "0.0.0.0", 8001)
+	assertDynFwdSpec("127.0.0.1:8002", "127.0.0.1", 8002)
+	assertDynFwdSpec("localhost:8003", "localhost", 8003)
+
+	assertDynFwdSpec("::1/8001", "::1", 8001)
+	assertDynFwdSpec("fe80::6358:bbae:26f8:7859/8002", "fe80::6358:bbae:26f8:7859", 8002)
+	assertDynFwdSpec("12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9/8003", "12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9", 8003)
+
+	assertDynFwdSpec("[::1]:8001", "::1", 8001)
+	assertDynFwdSpec("[fe80::6358:bbae:26f8:7859]:8002", "fe80::6358:bbae:26f8:7859", 8002)
+	assertDynFwdSpec("[12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9]:8003", "12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9", 8003)
+
+	// An empty address followed by a numeric port is not a Unix socket path.
+	assertDynFwdSpec("/8008", "*", 8008)
+
+	assertDynFwdSpec("/bind_socket", "/bind_socket", -1)
+	assertDynFwdSpec("/bind/socket", "/bind/socket", -1)
+	assertDynFwdSpec("/bind/socket:123", "/bind/socket:123", -1)
+
+	assertDynFwdError := func(arg, errMsg string) {
 		t.Helper()
-		assertBindCfgNil(arg, &addr, port)
-	}
-
-	assertBindCfgNil("8000", nil, 8000)
-	assertBindCfgNil("9000", nil, 9000)
-	assertBindCfg(":8000", "", 8000)
-	assertBindCfg("*:8001", "*", 8001)
-
-	assertBindCfg("0.0.0.0:8001", "0.0.0.0", 8001)
-	assertBindCfg("127.0.0.1:8002", "127.0.0.1", 8002)
-	assertBindCfg("localhost:8003", "localhost", 8003)
-
-	assertBindCfg("::1/8001", "::1", 8001)
-	assertBindCfg("fe80::6358:bbae:26f8:7859/8002", "fe80::6358:bbae:26f8:7859", 8002)
-	assertBindCfg("12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9/8003", "12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9", 8003)
-
-	assertBindCfg("[::1]:8001", "::1", 8001)
-	assertBindCfg("[fe80::6358:bbae:26f8:7859]:8002", "fe80::6358:bbae:26f8:7859", 8002)
-	assertBindCfg("[12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9]:8003", "12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9", 8003)
-
-	assertBindCfg("/bind_socket", "/bind_socket", -1)
-	assertBindCfg("/bind/socket", "/bind/socket", -1)
-
-	assertCfgError := func(arg, errMsg string) {
-		t.Helper()
-		_, err := parseBindCfg(arg)
+		_, err := parseDynFwdSpec(arg)
 		assert.NotNil(err)
 		assert.Contains(err.Error(), errMsg)
 	}
 
-	assertCfgError("A8000", "invalid bind specification: A8000")
-	assertCfgError("8000B", "invalid bind specification: 8000B")
-	assertCfgError("::8000", "invalid bind specification: ::8000")
-	assertCfgError("::1:8000", "invalid bind specification: ::1:8000")
-	assertCfgError("[:\t:1]:8000", "invalid bind specification: [:\t:1]:8000")
-	assertCfgError("A[::1]:8000", "invalid bind specification: A[::1]:8000")
-	assertCfgError("[::1]:8000B", "invalid bind specification: [::1]:8000B")
-	assertCfgError("[[::1]:8000", "invalid bind specification: [[::1]:8000")
-	assertCfgError("[::1]]:8000", "invalid bind specification: [::1]]:8000")
-	assertCfgError("localhost::8000", "invalid bind specification: localhost::8000")
-	assertCfgError(":127.0.0.1:8000", "invalid bind specification: :127.0.0.1:8000")
+	assertDynFwdError("A8000", "invalid bind specification: A8000")
+	assertDynFwdError("8000B", "invalid bind specification: 8000B")
+	assertDynFwdError("::8000", "invalid bind specification: ::8000")
+	assertDynFwdError("::1:8000", "invalid bind specification: ::1:8000")
+	assertDynFwdError("[:\t:1]:8000", "invalid bind specification: [:\t:1]:8000")
+	assertDynFwdError("A[::1]:8000", "invalid bind specification: A[::1]:8000")
+	assertDynFwdError("[::1]:8000B", "invalid bind specification: [::1]:8000B")
+	assertDynFwdError("[[::1]:8000", "invalid bind specification: [[::1]:8000")
+	assertDynFwdError("[::1]]:8000", "invalid bind specification: [::1]]:8000")
+	assertDynFwdError("localhost::8000", "invalid bind specification: localhost::8000")
+	assertDynFwdError(":127.0.0.1:8000", "invalid bind specification: :127.0.0.1:8000")
 }
 
 func TestParseForwardCfg_NormalTCP(t *testing.T) {
 	assert := assert.New(t)
-	assertForwardCfgNil := func(arg string, bindAddr *string, bindPort int, destHost string, destPort int) {
+	assertForwardSpec := func(arg, bindAddr string, bindPort int, destAddr string, destPort int) {
 		t.Helper()
-		cfg, err := parseForwardCfg(nil, false, arg)
+		spec, err := parseForwardCfg(nil, kForwardLocal, false, arg)
 		assert.Nil(err)
-		assert.Equal(&forwardCfg{false, arg, bindAddr, bindPort, destHost, destPort}, cfg)
-		assert.False(cfg.udp, "should be detected as TCP")
+		assert.Equal(&forwardSpec{
+			typ:      kForwardLocal,
+			udp:      false,
+			bindAddr: bindAddr,
+			bindPort: bindPort,
+			destAddr: destAddr,
+			destPort: destPort,
+		}, spec)
+		assert.False(spec.udp, "should be detected as TCP")
 	}
-	assertForwardCfg := func(arg string, bindAddr string, bindPort int, destHost string, destPort int) {
-		t.Helper()
-		assertForwardCfgNil(arg, &bindAddr, bindPort, destHost, destPort)
-	}
 
-	assertForwardCfgNil("8000 localhost:9000", nil, 8000, "localhost", 9000)
-	assertForwardCfgNil("8001 127.0.0.1:9001", nil, 8001, "127.0.0.1", 9001)
-	assertForwardCfgNil("8000 ::1/9000", nil, 8000, "::1", 9000)
-	assertForwardCfgNil("8000 [::1]:9000", nil, 8000, "::1", 9000)
-	assertForwardCfgNil("8000 fe80::6358:bbae:26f8:7859/9000", nil, 8000, "fe80::6358:bbae:26f8:7859", 9000)
-	assertForwardCfgNil("8000 [fe80::6358:bbae:26f8:7859]:9000", nil, 8000, "fe80::6358:bbae:26f8:7859", 9000)
+	assertForwardSpec("8000 localhost:9000", "", 8000, "localhost", 9000)
+	assertForwardSpec("8001 127.0.0.1:9001", "", 8001, "127.0.0.1", 9001)
+	assertForwardSpec("8000 ::1/9000", "", 8000, "::1", 9000)
+	assertForwardSpec("8000 [::1]:9000", "", 8000, "::1", 9000)
+	assertForwardSpec("8000 fe80::6358:bbae:26f8:7859/9000", "", 8000, "fe80::6358:bbae:26f8:7859", 9000)
+	assertForwardSpec("8000 [fe80::6358:bbae:26f8:7859]:9000", "", 8000, "fe80::6358:bbae:26f8:7859", 9000)
 
-	assertForwardCfg(":8001 localhost:9001", "", 8001, "localhost", 9001)
-	assertForwardCfg(":8002 [::1]:9002", "", 8002, "::1", 9002)
-	assertForwardCfg("*:8003 127.0.0.1:9003", "*", 8003, "127.0.0.1", 9003)
-	assertForwardCfg("*:8004 [fe80::6358:bbae:26f8:7859]:9004", "*", 8004, "fe80::6358:bbae:26f8:7859", 9004)
+	assertForwardSpec(":8001 localhost:9001", "*", 8001, "localhost", 9001)
+	assertForwardSpec(":8002 [::1]:9002", "*", 8002, "::1", 9002)
+	assertForwardSpec("*:8003 127.0.0.1:9003", "*", 8003, "127.0.0.1", 9003)
+	assertForwardSpec("*:8004 [fe80::6358:bbae:26f8:7859]:9004", "*", 8004, "fe80::6358:bbae:26f8:7859", 9004)
+	// A slash-prefixed numeric bind is an empty address with a port.
+	assertForwardSpec("/8008 localhost:9008", "*", 8008, "localhost", 9008)
 
-	assertForwardCfg("127.0.0.1:8001\tlocalhost:9001", "127.0.0.1", 8001, "localhost", 9001)
-	assertForwardCfg("localhost:8002\t127.0.0.1:9002", "localhost", 8002, "127.0.0.1", 9002)
-	assertForwardCfg("127.0.0.1:8003\t[::1]:9003", "127.0.0.1", 8003, "::1", 9003)
-	assertForwardCfg("localhost:8004\t[fe80::6358:bbae:26f8:7859]:9004", "localhost", 8004, "fe80::6358:bbae:26f8:7859", 9004)
-	assertForwardCfg("[::1]:8005\tlocalhost:9005", "::1", 8005, "localhost", 9005)
-	assertForwardCfg("[fe80::6358:bbae:26f8:7859]:8006\t127.0.0.1:9006", "fe80::6358:bbae:26f8:7859", 8006, "127.0.0.1", 9006)
-	assertForwardCfg("[12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9]:8007\t[::1]:9007", "12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9", 8007, "::1", 9007)
+	assertForwardSpec("127.0.0.1:8001\tlocalhost:9001", "127.0.0.1", 8001, "localhost", 9001)
+	assertForwardSpec("localhost:8002\t127.0.0.1:9002", "localhost", 8002, "127.0.0.1", 9002)
+	assertForwardSpec("127.0.0.1:8003\t[::1]:9003", "127.0.0.1", 8003, "::1", 9003)
+	assertForwardSpec("localhost:8004\t[fe80::6358:bbae:26f8:7859]:9004", "localhost", 8004, "fe80::6358:bbae:26f8:7859", 9004)
+	assertForwardSpec("[::1]:8005\tlocalhost:9005", "::1", 8005, "localhost", 9005)
+	assertForwardSpec("[fe80::6358:bbae:26f8:7859]:8006\t127.0.0.1:9006", "fe80::6358:bbae:26f8:7859", 8006, "127.0.0.1", 9006)
+	assertForwardSpec("[12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9]:8007\t[::1]:9007", "12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9", 8007, "::1", 9007)
 
-	assertForwardCfg("127.0.0.1/8001 \t localhost/9001", "127.0.0.1", 8001, "localhost", 9001)
-	assertForwardCfg("localhost/8002 \t 127.0.0.1/9002", "localhost", 8002, "127.0.0.1", 9002)
-	assertForwardCfg("127.0.0.1/8003 \t ::1/9003", "127.0.0.1", 8003, "::1", 9003)
-	assertForwardCfg("localhost/8004 \t fe80::6358:bbae:26f8:7859/9004", "localhost", 8004, "fe80::6358:bbae:26f8:7859", 9004)
-	assertForwardCfg("::1/8005 \t localhost/9005", "::1", 8005, "localhost", 9005)
-	assertForwardCfg("fe80::6358:bbae:26f8:7859/8006 \t 127.0.0.1/9006", "fe80::6358:bbae:26f8:7859", 8006, "127.0.0.1", 9006)
-	assertForwardCfg("12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9/8007 \t ::1/9007", "12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9", 8007, "::1", 9007)
-	assertForwardCfg("/8008 \t localhost/9008", "", 8008, "localhost", 9008)
-	assertForwardCfg("*/8009 \t fe80::6358:bbae:26f8:7859/9009", "*", 8009, "fe80::6358:bbae:26f8:7859", 9009)
+	assertForwardSpec("127.0.0.1/8001 \t localhost/9001", "127.0.0.1", 8001, "localhost", 9001)
+	assertForwardSpec("localhost/8002 \t 127.0.0.1/9002", "localhost", 8002, "127.0.0.1", 9002)
+	assertForwardSpec("127.0.0.1/8003 \t ::1/9003", "127.0.0.1", 8003, "::1", 9003)
+	assertForwardSpec("localhost/8004 \t fe80::6358:bbae:26f8:7859/9004", "localhost", 8004, "fe80::6358:bbae:26f8:7859", 9004)
+	assertForwardSpec("::1/8005 \t localhost/9005", "::1", 8005, "localhost", 9005)
+	assertForwardSpec("fe80::6358:bbae:26f8:7859/8006 \t 127.0.0.1/9006", "fe80::6358:bbae:26f8:7859", 8006, "127.0.0.1", 9006)
+	assertForwardSpec("12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9/8007 \t ::1/9007", "12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9", 8007, "::1", 9007)
+	assertForwardSpec("/8008 \t localhost/9008", "*", 8008, "localhost", 9008)
+	assertForwardSpec("*/8009 \t fe80::6358:bbae:26f8:7859/9009", "*", 8009, "fe80::6358:bbae:26f8:7859", 9009)
 
-	assertForwardCfgNil("8000 /forward_socket", nil, 8000, "/forward_socket", -1)
-	assertForwardCfgNil("8000 \t /forward/socket", nil, 8000, "/forward/socket", -1)
-	assertForwardCfg("localhost:8001 /forward_socket", "localhost", 8001, "/forward_socket", -1)
-	assertForwardCfg("localhost:8001 \t /forward/socket", "localhost", 8001, "/forward/socket", -1)
-	assertForwardCfg("/bind_socket localhost:9001", "/bind_socket", -1, "localhost", 9001)
-	assertForwardCfg("/bind/socket \t localhost:9002", "/bind/socket", -1, "localhost", 9002)
-	assertForwardCfg("/bind_socket /forward_socket", "/bind_socket", -1, "/forward_socket", -1)
-	assertForwardCfg("/bind/socket \t /forward/socket", "/bind/socket", -1, "/forward/socket", -1)
+	assertForwardSpec("8000 /forward_socket", "", 8000, "/forward_socket", -1)
+	assertForwardSpec("8000 \t /forward/socket", "", 8000, "/forward/socket", -1)
+	assertForwardSpec("localhost:8001 /forward_socket", "localhost", 8001, "/forward_socket", -1)
+	assertForwardSpec("localhost:8001 \t /forward/socket", "localhost", 8001, "/forward/socket", -1)
+	assertForwardSpec("/bind_socket localhost:9001", "/bind_socket", -1, "localhost", 9001)
+	assertForwardSpec("/bind/socket \t localhost:9002", "/bind/socket", -1, "localhost", 9002)
+	assertForwardSpec("/bind_socket /forward_socket", "/bind_socket", -1, "/forward_socket", -1)
+	assertForwardSpec("/bind/socket \t /forward/socket", "/bind/socket", -1, "/forward/socket", -1)
+	assertForwardSpec("/bind/socket:123 /forward/socket:456", "/bind/socket:123", -1, "/forward/socket:456", -1)
 
 	t.Setenv("TSSH_TEST_BIND_SOCKET", "/tmp/bind.sock")
 	t.Setenv("TSSH_TEST_DEST_SOCKET", "/tmp/forward.sock")
-	assertForwardCfg("${TSSH_TEST_BIND_SOCKET} ${TSSH_TEST_DEST_SOCKET}", "/tmp/bind.sock", -1, "/tmp/forward.sock", -1)
+	assertForwardSpec("${TSSH_TEST_BIND_SOCKET} ${TSSH_TEST_DEST_SOCKET}", "/tmp/bind.sock", -1, "/tmp/forward.sock", -1)
 }
 
 func TestParseForwardCfg_InvalidTCP(t *testing.T) {
 	assert := assert.New(t)
-	assertArgError := func(arg, errMsg string) {
+	assertForwardError := func(arg, errMsg string) {
 		t.Helper()
-		_, err := parseForwardCfg(nil, false, arg)
+		_, err := parseForwardCfg(nil, kForwardLocal, false, arg)
 		assert.NotNil(err)
 		assert.Contains(err.Error(), errMsg)
 	}
 
-	assertArgError("::1:8000 localhost:9000", "invalid forwarding config: ::1:8000 localhost:9000")
-	assertArgError("A[::1]:8000 localhost:9000", "invalid forwarding config: A[::1]:8000 localhost:9000")
-	assertArgError("[::1]:8000 localhost:9000B", "invalid forwarding config: [::1]:8000 localhost:9000B")
-	assertArgError("[[::1]:8000 localhost:9000", "invalid forwarding config: [[::1]:8000 localhost:9000")
-	assertArgError("[::1]]:8000 localhost:9000", "invalid forwarding config: [::1]]:8000 localhost:9000")
-	assertArgError("[:\t:1]:8000 localhost:9000", "invalid forwarding config: [:\t:1]:8000 localhost:9000")
+	assertForwardError("::1:8000 localhost:9000", "invalid forwarding config: ::1:8000 localhost:9000")
+	assertForwardError("A[::1]:8000 localhost:9000", "invalid forwarding config: A[::1]:8000 localhost:9000")
+	assertForwardError("[::1]:8000 localhost:9000B", "invalid forwarding config: [::1]:8000 localhost:9000B")
+	assertForwardError("[[::1]:8000 localhost:9000", "invalid forwarding config: [[::1]:8000 localhost:9000")
+	assertForwardError("[::1]]:8000 localhost:9000", "invalid forwarding config: [::1]]:8000 localhost:9000")
+	assertForwardError("[:\t:1]:8000 localhost:9000", "invalid forwarding config: [:\t:1]:8000 localhost:9000")
 
-	assertArgError("127.0.0.1:8000 ::1:9000", "invalid forwarding config: 127.0.0.1:8000 ::1:9000")
-	assertArgError("127.0.0.1:A8000 [::1]:9000", "invalid forwarding config: 127.0.0.1:A8000 [::1]:9000")
-	assertArgError("127.0.0.1:8000 [::1]:9000B", "invalid forwarding config: 127.0.0.1:8000 [::1]:9000B")
-	assertArgError("127.0.0.1:8000 [[::1]:9000", "invalid forwarding config: 127.0.0.1:8000 [[::1]:9000")
-	assertArgError("127.0.0.1:8000 [::1]]:9000", "invalid forwarding config: 127.0.0.1:8000 [::1]]:9000")
-	assertArgError("127.0.0.1:8000 [:\t:1]:9000", "invalid forwarding config: 127.0.0.1:8000 [:\t:1]:9000")
+	assertForwardError("127.0.0.1:8000 ::1:9000", "invalid forwarding config: 127.0.0.1:8000 ::1:9000")
+	assertForwardError("127.0.0.1:A8000 [::1]:9000", "invalid forwarding config: 127.0.0.1:A8000 [::1]:9000")
+	assertForwardError("127.0.0.1:8000 [::1]:9000B", "invalid forwarding config: 127.0.0.1:8000 [::1]:9000B")
+	assertForwardError("127.0.0.1:8000 [[::1]:9000", "invalid forwarding config: 127.0.0.1:8000 [[::1]:9000")
+	assertForwardError("127.0.0.1:8000 [::1]]:9000", "invalid forwarding config: 127.0.0.1:8000 [::1]]:9000")
+	assertForwardError("127.0.0.1:8000 [:\t:1]:9000", "invalid forwarding config: 127.0.0.1:8000 [:\t:1]:9000")
+
+	assertForwardError("8000 :8000", "destination address is empty")
 }
 
 func TestParseForwardArg_NormalTCP(t *testing.T) {
 	assert := assert.New(t)
-	assertForwardCfgNil := func(arg string, bindAddr *string, bindPort int, destHost string, destPort int) {
+	assertForwardSpec := func(arg, bindAddr string, bindPort int, destAddr string, destPort int) {
 		t.Helper()
-		cfg, err := parseForwardArg(arg)
+		spec, err := parseForwardArg(kForwardLocal, arg)
 		assert.Nil(err)
-		assert.Equal(&forwardCfg{false, arg, bindAddr, bindPort, destHost, destPort}, cfg)
-		assert.False(cfg.udp, "should be detected as TCP")
+		assert.Equal(&forwardSpec{
+			typ:      kForwardLocal,
+			udp:      false,
+			bindAddr: bindAddr,
+			bindPort: bindPort,
+			destAddr: destAddr,
+			destPort: destPort,
+		}, spec)
+		assert.False(spec.udp, "should be detected as TCP")
 	}
-	assertForwardCfg := func(arg string, bindAddr string, bindPort int, destHost string, destPort int) {
-		t.Helper()
-		assertForwardCfgNil(arg, &bindAddr, bindPort, destHost, destPort)
-	}
 
-	assertForwardCfgNil("8000:localhost:9000", nil, 8000, "localhost", 9000)
-	assertForwardCfgNil("8001:127.0.0.1:9001", nil, 8001, "127.0.0.1", 9001)
-	assertForwardCfgNil("8000/::1/9000", nil, 8000, "::1", 9000)
-	assertForwardCfgNil("8000:[::1]:9000", nil, 8000, "::1", 9000)
-	assertForwardCfgNil("8000/fe80::6358:bbae:26f8:7859/9000", nil, 8000, "fe80::6358:bbae:26f8:7859", 9000)
-	assertForwardCfgNil("8000:[fe80::6358:bbae:26f8:7859]:9000", nil, 8000, "fe80::6358:bbae:26f8:7859", 9000)
+	assertForwardSpec("8000:localhost:9000", "", 8000, "localhost", 9000)
+	assertForwardSpec("8001:127.0.0.1:9001", "", 8001, "127.0.0.1", 9001)
+	assertForwardSpec("8000/::1/9000", "", 8000, "::1", 9000)
+	assertForwardSpec("8000:[::1]:9000", "", 8000, "::1", 9000)
+	assertForwardSpec("8000/fe80::6358:bbae:26f8:7859/9000", "", 8000, "fe80::6358:bbae:26f8:7859", 9000)
+	assertForwardSpec("8000:[fe80::6358:bbae:26f8:7859]:9000", "", 8000, "fe80::6358:bbae:26f8:7859", 9000)
 
-	assertForwardCfg(":8001:localhost:9001", "", 8001, "localhost", 9001)
-	assertForwardCfg(":8002:[::1]:9002", "", 8002, "::1", 9002)
-	assertForwardCfg("*:8003:127.0.0.1:9003", "*", 8003, "127.0.0.1", 9003)
-	assertForwardCfg("*:8004:[fe80::6358:bbae:26f8:7859]:9004", "*", 8004, "fe80::6358:bbae:26f8:7859", 9004)
+	assertForwardSpec(":8001:localhost:9001", "*", 8001, "localhost", 9001)
+	assertForwardSpec(":8002:[::1]:9002", "*", 8002, "::1", 9002)
+	assertForwardSpec("*:8003:127.0.0.1:9003", "*", 8003, "127.0.0.1", 9003)
+	assertForwardSpec("*:8004:[fe80::6358:bbae:26f8:7859]:9004", "*", 8004, "fe80::6358:bbae:26f8:7859", 9004)
 
-	assertForwardCfg("127.0.0.1:8001:localhost:9001", "127.0.0.1", 8001, "localhost", 9001)
-	assertForwardCfg("localhost:8002:127.0.0.1:9002", "localhost", 8002, "127.0.0.1", 9002)
-	assertForwardCfg("127.0.0.1:8003:[::1]:9003", "127.0.0.1", 8003, "::1", 9003)
-	assertForwardCfg("localhost:8004:[fe80::6358:bbae:26f8:7859]:9004", "localhost", 8004, "fe80::6358:bbae:26f8:7859", 9004)
-	assertForwardCfg("[::1]:8005:localhost:9005", "::1", 8005, "localhost", 9005)
-	assertForwardCfg("[fe80::6358:bbae:26f8:7859]:8006:127.0.0.1:9006", "fe80::6358:bbae:26f8:7859", 8006, "127.0.0.1", 9006)
-	assertForwardCfg("[12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9]:8007:[::1]:9007", "12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9", 8007, "::1", 9007)
+	assertForwardSpec("127.0.0.1:8001:localhost:9001", "127.0.0.1", 8001, "localhost", 9001)
+	assertForwardSpec("localhost:8002:127.0.0.1:9002", "localhost", 8002, "127.0.0.1", 9002)
+	assertForwardSpec("127.0.0.1:8003:[::1]:9003", "127.0.0.1", 8003, "::1", 9003)
+	assertForwardSpec("localhost:8004:[fe80::6358:bbae:26f8:7859]:9004", "localhost", 8004, "fe80::6358:bbae:26f8:7859", 9004)
+	assertForwardSpec("[::1]:8005:localhost:9005", "::1", 8005, "localhost", 9005)
+	assertForwardSpec("[fe80::6358:bbae:26f8:7859]:8006:127.0.0.1:9006", "fe80::6358:bbae:26f8:7859", 8006, "127.0.0.1", 9006)
+	assertForwardSpec("[12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9]:8007:[::1]:9007", "12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9", 8007, "::1", 9007)
 
-	assertForwardCfg("127.0.0.1/8001/localhost/9001", "127.0.0.1", 8001, "localhost", 9001)
-	assertForwardCfg("localhost/8002/127.0.0.1/9002", "localhost", 8002, "127.0.0.1", 9002)
-	assertForwardCfg("127.0.0.1/8003/::1/9003", "127.0.0.1", 8003, "::1", 9003)
-	assertForwardCfg("localhost/8004/fe80::6358:bbae:26f8:7859/9004", "localhost", 8004, "fe80::6358:bbae:26f8:7859", 9004)
-	assertForwardCfg("::1/8005/localhost/9005", "::1", 8005, "localhost", 9005)
-	assertForwardCfg("fe80::6358:bbae:26f8:7859/8006/127.0.0.1/9006", "fe80::6358:bbae:26f8:7859", 8006, "127.0.0.1", 9006)
-	assertForwardCfg("12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9/8007/::1/9007", "12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9", 8007, "::1", 9007)
-	assertForwardCfg("/8008/localhost/9008", "", 8008, "localhost", 9008)
-	assertForwardCfg("*/8009/fe80::6358:bbae:26f8:7859/9009", "*", 8009, "fe80::6358:bbae:26f8:7859", 9009)
+	assertForwardSpec("127.0.0.1/8001/localhost/9001", "127.0.0.1", 8001, "localhost", 9001)
+	assertForwardSpec("localhost/8002/127.0.0.1/9002", "localhost", 8002, "127.0.0.1", 9002)
+	assertForwardSpec("127.0.0.1/8003/::1/9003", "127.0.0.1", 8003, "::1", 9003)
+	assertForwardSpec("localhost/8004/fe80::6358:bbae:26f8:7859/9004", "localhost", 8004, "fe80::6358:bbae:26f8:7859", 9004)
+	assertForwardSpec("::1/8005/localhost/9005", "::1", 8005, "localhost", 9005)
+	assertForwardSpec("fe80::6358:bbae:26f8:7859/8006/127.0.0.1/9006", "fe80::6358:bbae:26f8:7859", 8006, "127.0.0.1", 9006)
+	assertForwardSpec("12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9/8007/::1/9007", "12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9", 8007, "::1", 9007)
+	assertForwardSpec("/8008/localhost/9008", "*", 8008, "localhost", 9008)
+	assertForwardSpec("*/8009/fe80::6358:bbae:26f8:7859/9009", "*", 8009, "fe80::6358:bbae:26f8:7859", 9009)
 
-	assertForwardCfgNil("8000:/forward_socket", nil, 8000, "/forward_socket", -1)
-	assertForwardCfgNil("8000:/forward/socket", nil, 8000, "/forward/socket", -1)
-	assertForwardCfg("localhost:8001:/forward_socket", "localhost", 8001, "/forward_socket", -1)
-	assertForwardCfg("localhost:8001:/forward/socket", "localhost", 8001, "/forward/socket", -1)
-	assertForwardCfg("/bind_socket:localhost:9001", "/bind_socket", -1, "localhost", 9001)
-	assertForwardCfg("/bind/socket:localhost:9002", "/bind/socket", -1, "localhost", 9002)
-	assertForwardCfg("/bind_socket:/forward_socket", "/bind_socket", -1, "/forward_socket", -1)
-	assertForwardCfg("/bind/socket:/forward/socket", "/bind/socket", -1, "/forward/socket", -1)
+	assertForwardSpec("8000:/forward_socket", "", 8000, "/forward_socket", -1)
+	assertForwardSpec("8000:/forward/socket", "", 8000, "/forward/socket", -1)
+	assertForwardSpec("localhost:8001:/forward_socket", "localhost", 8001, "/forward_socket", -1)
+	assertForwardSpec("localhost:8001:/forward/socket", "localhost", 8001, "/forward/socket", -1)
+	assertForwardSpec("/bind_socket:localhost:9001", "/bind_socket", -1, "localhost", 9001)
+	assertForwardSpec("/bind/socket:localhost:9002", "/bind/socket", -1, "localhost", 9002)
+	assertForwardSpec("/bind_socket:/forward_socket", "/bind_socket", -1, "/forward_socket", -1)
+	assertForwardSpec("/bind/socket:/forward/socket", "/bind/socket", -1, "/forward/socket", -1)
 }
 
 func TestParseForwardArg_InvalidTCP(t *testing.T) {
 	assert := assert.New(t)
-	assertArgError := func(arg, errMsg string) {
+	assertFwdArgError := func(arg, errMsg string) {
 		t.Helper()
-		_, err := parseForwardArg(arg)
+		_, err := parseForwardArg(kForwardLocal, arg)
 		assert.NotNil(err)
 		assert.Contains(err.Error(), errMsg)
 	}
 
-	assertArgError("::1:8000:localhost:9000", "invalid forwarding specification: ::1:8000:localhost:9000")
-	assertArgError("A[::1]:8000:localhost:9000", "invalid forwarding specification: A[::1]:8000:localhost:9000")
-	assertArgError("[::1]:8000:localhost:9000B", "invalid forwarding specification: [::1]:8000:localhost:9000B")
-	assertArgError("[[::1]:8000:localhost:9000", "invalid forwarding specification: [[::1]:8000:localhost:9000")
-	assertArgError("[::1]]:8000:localhost:9000", "invalid forwarding specification: [::1]]:8000:localhost:9000")
-	assertArgError("[:\t:1]:8000:localhost:9000", "invalid forwarding specification: [:\t:1]:8000:localhost:9000")
+	assertFwdArgError("::1:8000:localhost:9000", "invalid forwarding specification: ::1:8000:localhost:9000")
+	assertFwdArgError("A[::1]:8000:localhost:9000", "invalid forwarding specification: A[::1]:8000:localhost:9000")
+	assertFwdArgError("[::1]:8000:localhost:9000B", "invalid forwarding specification: [::1]:8000:localhost:9000B")
+	assertFwdArgError("[[::1]:8000:localhost:9000", "invalid forwarding specification: [[::1]:8000:localhost:9000")
+	assertFwdArgError("[::1]]:8000:localhost:9000", "invalid forwarding specification: [::1]]:8000:localhost:9000")
+	assertFwdArgError("[:\t:1]:8000:localhost:9000", "invalid forwarding specification: [:\t:1]:8000:localhost:9000")
 
-	assertArgError("127.0.0.1:8000:::1:9000", "invalid forwarding specification: 127.0.0.1:8000:::1:9000")
-	assertArgError("127.0.0.1:A8000:[::1]:9000", "invalid forwarding specification: 127.0.0.1:A8000:[::1]:9000")
-	assertArgError("127.0.0.1:8000:[::1]:9000B", "invalid forwarding specification: 127.0.0.1:8000:[::1]:9000B")
-	assertArgError("127.0.0.1:8000:[[::1]:9000", "invalid forwarding specification: 127.0.0.1:8000:[[::1]:9000")
-	assertArgError("127.0.0.1:8000:[::1]]:9000", "invalid forwarding specification: 127.0.0.1:8000:[::1]]:9000")
-	assertArgError("127.0.0.1:8000:[:\t:1]:9000", "invalid forwarding specification: 127.0.0.1:8000:[:\t:1]:9000")
+	assertFwdArgError("127.0.0.1:8000:::1:9000", "invalid forwarding specification: 127.0.0.1:8000:::1:9000")
+	assertFwdArgError("127.0.0.1:A8000:[::1]:9000", "invalid forwarding specification: 127.0.0.1:A8000:[::1]:9000")
+	assertFwdArgError("127.0.0.1:8000:[::1]:9000B", "invalid forwarding specification: 127.0.0.1:8000:[::1]:9000B")
+	assertFwdArgError("127.0.0.1:8000:[[::1]:9000", "invalid forwarding specification: 127.0.0.1:8000:[[::1]:9000")
+	assertFwdArgError("127.0.0.1:8000:[::1]]:9000", "invalid forwarding specification: 127.0.0.1:8000:[::1]]:9000")
+	assertFwdArgError("127.0.0.1:8000:[:\t:1]:9000", "invalid forwarding specification: 127.0.0.1:8000:[:\t:1]:9000")
+
+	assertFwdArgError("8000::8000", "destination address is empty")
 }
 
 func TestParseForwardCfg_NormalUDP(t *testing.T) {
 	assert := assert.New(t)
-
-	assertForwardCfgNil := func(arg string, bindAddr *string, bindPort int, destHost string, destPort int) {
+	assertForwardSpec := func(arg, bindAddr string, bindPort int, destAddr string, destPort int) {
 		t.Helper()
-		cfg, err := parseForwardCfg(nil, true, arg)
+		spec, err := parseForwardCfg(nil, kForwardLocal, true, arg)
 		assert.Nil(err)
-		assert.Equal(&forwardCfg{true, arg, bindAddr, bindPort, destHost, destPort}, cfg)
-		assert.True(cfg.udp, "should be detected as UDP")
-	}
-	assertForwardCfg := func(arg string, bindAddr string, bindPort int, destHost string, destPort int) {
-		t.Helper()
-		assertForwardCfgNil(arg, &bindAddr, bindPort, destHost, destPort)
+		assert.Equal(&forwardSpec{
+			typ:      kForwardLocal,
+			udp:      true,
+			bindAddr: bindAddr,
+			bindPort: bindPort,
+			destAddr: destAddr,
+			destPort: destPort,
+		}, spec)
+		assert.True(spec.udp, "should be detected as UDP")
 	}
 
-	assertForwardCfgNil("8000 localhost:9000", nil, 8000, "localhost", 9000)
-	assertForwardCfgNil("8001 127.0.0.1:9001", nil, 8001, "127.0.0.1", 9001)
-	assertForwardCfgNil("8000 ::1/9000", nil, 8000, "::1", 9000)
-	assertForwardCfgNil("8000 [::1]:9000", nil, 8000, "::1", 9000)
-	assertForwardCfgNil("8000 fe80::6358:bbae:26f8:7859/9000", nil, 8000, "fe80::6358:bbae:26f8:7859", 9000)
-	assertForwardCfgNil("8000 [fe80::6358:bbae:26f8:7859]:9000", nil, 8000, "fe80::6358:bbae:26f8:7859", 9000)
+	assertForwardSpec("8000 localhost:9000", "", 8000, "localhost", 9000)
+	assertForwardSpec("8001 127.0.0.1:9001", "", 8001, "127.0.0.1", 9001)
+	assertForwardSpec("8000 ::1/9000", "", 8000, "::1", 9000)
+	assertForwardSpec("8000 [::1]:9000", "", 8000, "::1", 9000)
+	assertForwardSpec("8000 fe80::6358:bbae:26f8:7859/9000", "", 8000, "fe80::6358:bbae:26f8:7859", 9000)
+	assertForwardSpec("8000 [fe80::6358:bbae:26f8:7859]:9000", "", 8000, "fe80::6358:bbae:26f8:7859", 9000)
 
-	assertForwardCfg(":8001 localhost:9001", "", 8001, "localhost", 9001)
-	assertForwardCfg(":8002 [::1]:9002", "", 8002, "::1", 9002)
-	assertForwardCfg("*:8003 127.0.0.1:9003", "*", 8003, "127.0.0.1", 9003)
-	assertForwardCfg("*:8004 [fe80::6358:bbae:26f8:7859]:9004", "*", 8004, "fe80::6358:bbae:26f8:7859", 9004)
+	assertForwardSpec(":8001 localhost:9001", "*", 8001, "localhost", 9001)
+	assertForwardSpec(":8002 [::1]:9002", "*", 8002, "::1", 9002)
+	assertForwardSpec("*:8003 127.0.0.1:9003", "*", 8003, "127.0.0.1", 9003)
+	assertForwardSpec("*:8004 [fe80::6358:bbae:26f8:7859]:9004", "*", 8004, "fe80::6358:bbae:26f8:7859", 9004)
+	assertForwardSpec("/8008 localhost:9008", "*", 8008, "localhost", 9008)
 }
 
 func TestParseForwardArg_NormalUDP(t *testing.T) {
 	assert := assert.New(t)
-	assertForwardCfgNil := func(arg string, bindAddr *string, bindPort int, destHost string, destPort int) {
+	assertForwardSpec := func(arg, bindAddr string, bindPort int, destAddr string, destPort int) {
 		t.Helper()
-		cfg, err := parseForwardArg(arg)
+		spec, err := parseForwardArg(kForwardLocal, arg)
 		assert.Nil(err)
-		assert.Equal(&forwardCfg{true, arg, bindAddr, bindPort, destHost, destPort}, cfg)
-		assert.True(cfg.udp, "should be detected as UDP")
+		assert.Equal(&forwardSpec{
+			typ:      kForwardLocal,
+			udp:      true,
+			bindAddr: bindAddr,
+			bindPort: bindPort,
+			destAddr: destAddr,
+			destPort: destPort,
+		}, spec)
+		assert.True(spec.udp, "should be detected as UDP")
 	}
-	assertForwardCfg := func(arg string, bindAddr string, bindPort int, destHost string, destPort int) {
-		t.Helper()
-		assertForwardCfgNil(arg, &bindAddr, bindPort, destHost, destPort)
-	}
 
-	assertForwardCfgNil("udp/8000:localhost:9000", nil, 8000, "localhost", 9000)
-	assertForwardCfgNil("Udp/8001:127.0.0.1:9001", nil, 8001, "127.0.0.1", 9001)
-	assertForwardCfgNil("UDP/8000/::1/9000", nil, 8000, "::1", 9000)
-	assertForwardCfgNil("udp/8000:[::1]:9000", nil, 8000, "::1", 9000)
-	assertForwardCfgNil("Udp/8000/fe80::6358:bbae:26f8:7859/9000", nil, 8000, "fe80::6358:bbae:26f8:7859", 9000)
-	assertForwardCfgNil("UDP/8000:[fe80::6358:bbae:26f8:7859]:9000", nil, 8000, "fe80::6358:bbae:26f8:7859", 9000)
+	assertForwardSpec("udp/8000:localhost:9000", "", 8000, "localhost", 9000)
+	assertForwardSpec("Udp/8001:127.0.0.1:9001", "", 8001, "127.0.0.1", 9001)
+	assertForwardSpec("UDP/8000/::1/9000", "", 8000, "::1", 9000)
+	assertForwardSpec("udp/8000:[::1]:9000", "", 8000, "::1", 9000)
+	assertForwardSpec("Udp/8000/fe80::6358:bbae:26f8:7859/9000", "", 8000, "fe80::6358:bbae:26f8:7859", 9000)
+	assertForwardSpec("UDP/8000:[fe80::6358:bbae:26f8:7859]:9000", "", 8000, "fe80::6358:bbae:26f8:7859", 9000)
 
-	assertForwardCfg("udp/:8001:localhost:9001", "", 8001, "localhost", 9001)
-	assertForwardCfg("udp/:8002:[::1]:9002", "", 8002, "::1", 9002)
-	assertForwardCfg("udp/*:8003:127.0.0.1:9003", "*", 8003, "127.0.0.1", 9003)
-	assertForwardCfg("udp/*:8004:[fe80::6358:bbae:26f8:7859]:9004", "*", 8004, "fe80::6358:bbae:26f8:7859", 9004)
+	assertForwardSpec("udp/:8001:localhost:9001", "*", 8001, "localhost", 9001)
+	assertForwardSpec("udp/:8002:[::1]:9002", "*", 8002, "::1", 9002)
+	assertForwardSpec("udp/*:8003:127.0.0.1:9003", "*", 8003, "127.0.0.1", 9003)
+	assertForwardSpec("udp/*:8004:[fe80::6358:bbae:26f8:7859]:9004", "*", 8004, "fe80::6358:bbae:26f8:7859", 9004)
 
-	assertForwardCfg("UDP/127.0.0.1:8001:localhost:9001", "127.0.0.1", 8001, "localhost", 9001)
-	assertForwardCfg("UDP/localhost:8002:127.0.0.1:9002", "localhost", 8002, "127.0.0.1", 9002)
-	assertForwardCfg("UDP/127.0.0.1:8003:[::1]:9003", "127.0.0.1", 8003, "::1", 9003)
-	assertForwardCfg("UDP/localhost:8004:[fe80::6358:bbae:26f8:7859]:9004", "localhost", 8004, "fe80::6358:bbae:26f8:7859", 9004)
-	assertForwardCfg("UDP/[::1]:8005:localhost:9005", "::1", 8005, "localhost", 9005)
-	assertForwardCfg("UDP/[fe80::6358:bbae:26f8:7859]:8006:127.0.0.1:9006", "fe80::6358:bbae:26f8:7859", 8006, "127.0.0.1", 9006)
-	assertForwardCfg("UDP/[12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9]:8007:[::1]:9007", "12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9", 8007, "::1", 9007)
+	assertForwardSpec("UDP/127.0.0.1:8001:localhost:9001", "127.0.0.1", 8001, "localhost", 9001)
+	assertForwardSpec("UDP/localhost:8002:127.0.0.1:9002", "localhost", 8002, "127.0.0.1", 9002)
+	assertForwardSpec("UDP/127.0.0.1:8003:[::1]:9003", "127.0.0.1", 8003, "::1", 9003)
+	assertForwardSpec("UDP/localhost:8004:[fe80::6358:bbae:26f8:7859]:9004", "localhost", 8004, "fe80::6358:bbae:26f8:7859", 9004)
+	assertForwardSpec("UDP/[::1]:8005:localhost:9005", "::1", 8005, "localhost", 9005)
+	assertForwardSpec("UDP/[fe80::6358:bbae:26f8:7859]:8006:127.0.0.1:9006", "fe80::6358:bbae:26f8:7859", 8006, "127.0.0.1", 9006)
+	assertForwardSpec("UDP/[12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9]:8007:[::1]:9007", "12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9", 8007, "::1", 9007)
 
-	assertForwardCfg("udp_127.0.0.1/8001/localhost/9001", "127.0.0.1", 8001, "localhost", 9001)
-	assertForwardCfg("udp_localhost/8002/127.0.0.1/9002", "localhost", 8002, "127.0.0.1", 9002)
-	assertForwardCfg("Udp_127.0.0.1/8003/::1/9003", "127.0.0.1", 8003, "::1", 9003)
-	assertForwardCfg("Udp_localhost/8004/fe80::6358:bbae:26f8:7859/9004", "localhost", 8004, "fe80::6358:bbae:26f8:7859", 9004)
-	assertForwardCfg("UDP_::1/8005/localhost/9005", "::1", 8005, "localhost", 9005)
-	assertForwardCfg("UDP_fe80::6358:bbae:26f8:7859/8006/127.0.0.1/9006", "fe80::6358:bbae:26f8:7859", 8006, "127.0.0.1", 9006)
-	assertForwardCfg("udp-12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9/8007/::1/9007", "12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9", 8007, "::1", 9007)
-	assertForwardCfg("Udp-/8008/localhost/9008", "", 8008, "localhost", 9008)
-	assertForwardCfg("UDP-*/8009/fe80::6358:bbae:26f8:7859/9009", "*", 8009, "fe80::6358:bbae:26f8:7859", 9009)
+	assertForwardSpec("udp_127.0.0.1/8001/localhost/9001", "127.0.0.1", 8001, "localhost", 9001)
+	assertForwardSpec("udp_localhost/8002/127.0.0.1/9002", "localhost", 8002, "127.0.0.1", 9002)
+	assertForwardSpec("Udp_127.0.0.1/8003/::1/9003", "127.0.0.1", 8003, "::1", 9003)
+	assertForwardSpec("Udp_localhost/8004/fe80::6358:bbae:26f8:7859/9004", "localhost", 8004, "fe80::6358:bbae:26f8:7859", 9004)
+	assertForwardSpec("UDP_::1/8005/localhost/9005", "::1", 8005, "localhost", 9005)
+	assertForwardSpec("UDP_fe80::6358:bbae:26f8:7859/8006/127.0.0.1/9006", "fe80::6358:bbae:26f8:7859", 8006, "127.0.0.1", 9006)
+	assertForwardSpec("udp-12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9/8007/::1/9007", "12a5:00c8:dae6:bd0a:8312:07f8:bc94:a1d9", 8007, "::1", 9007)
+	assertForwardSpec("Udp-/8008/localhost/9008", "*", 8008, "localhost", 9008)
+	assertForwardSpec("UDP-*/8009/fe80::6358:bbae:26f8:7859/9009", "*", 8009, "fe80::6358:bbae:26f8:7859", 9009)
 
-	assertForwardCfgNil("udp/8000:/forward_socket", nil, 8000, "/forward_socket", -1)
-	assertForwardCfgNil("Udp/8000:/forward/socket", nil, 8000, "/forward/socket", -1)
-	assertForwardCfg("udp:localhost:8001:/forward_socket", "localhost", 8001, "/forward_socket", -1)
-	assertForwardCfg("Udp:localhost:8001:/forward/socket", "localhost", 8001, "/forward/socket", -1)
-	assertForwardCfg("Udp:/bind_socket:localhost:9001", "/bind_socket", -1, "localhost", 9001)
-	assertForwardCfg("UDP:/bind/socket:localhost:9002", "/bind/socket", -1, "localhost", 9002)
-	assertForwardCfg("UDP:/bind_socket:/forward_socket", "/bind_socket", -1, "/forward_socket", -1)
-	assertForwardCfg("UDP:/bind/socket:/forward/socket", "/bind/socket", -1, "/forward/socket", -1)
+	assertForwardSpec("udp/8000:/forward_socket", "", 8000, "/forward_socket", -1)
+	assertForwardSpec("Udp/8000:/forward/socket", "", 8000, "/forward/socket", -1)
+	assertForwardSpec("udp:localhost:8001:/forward_socket", "localhost", 8001, "/forward_socket", -1)
+	assertForwardSpec("Udp:localhost:8001:/forward/socket", "localhost", 8001, "/forward/socket", -1)
+	assertForwardSpec("Udp:/bind_socket:localhost:9001", "/bind_socket", -1, "localhost", 9001)
+	assertForwardSpec("UDP:/bind/socket:localhost:9002", "/bind/socket", -1, "localhost", 9002)
+	assertForwardSpec("UDP:/bind_socket:/forward_socket", "/bind_socket", -1, "/forward_socket", -1)
+	assertForwardSpec("UDP:/bind/socket:/forward/socket", "/bind/socket", -1, "/forward/socket", -1)
 }

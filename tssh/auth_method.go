@@ -281,7 +281,7 @@ func getPasswordAuthMethod(param *sshParam) ssh.AuthMethod {
 		} else if idx == 2 && rememberPassword {
 			warning("the password configuration for '%s' is incorrect", param.args.Destination)
 		}
-		secret, err := readSecret(fmt.Sprintf("%s@%s's password: ", param.user, param.host))
+		secret, err := readSecret(fmt.Sprintf("%s@%s's password: ", param.loginUser, param.serverHost))
 		if err != nil {
 			return "", err
 		}
@@ -362,7 +362,7 @@ func getKeyboardInteractiveAuthMethod(param *sshParam) ssh.AuthMethod {
 						warning("the question answer configuration of '%s' for '%s' is incorrect", question, param.args.Destination)
 					}
 				}
-				secret, err := readSecret(fmt.Sprintf("(%s@%s) %s", param.user, param.host, strings.ReplaceAll(question, "\n", "\r\n")))
+				secret, err := readSecret(fmt.Sprintf("(%s@%s) %s", param.loginUser, param.serverHost, strings.ReplaceAll(question, "\n", "\r\n")))
 				if err != nil {
 					return nil, err
 				}

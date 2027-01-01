@@ -1,3 +1,5 @@
+//go:build !windows
+
 /*
 MIT License
 
@@ -35,7 +37,35 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// OpenSSH multiplexing protocol constants.
+// muxTsshInfo contains metadata exchanged through the tssh-specific mux hello extension.
+type muxTsshInfo struct {
+	// Version is the version of the tssh-specific mux hello extension protocol.
+	Version uint32 `json:"version"`
+
+	// Transport identifies the transport used by the control master's upstream connection.
+	Transport string `json:"transport,omitempty"`
+}
+
+const (
+	// kMuxHelloExtTssh identifies the private mux hello extension
+	// through which a tssh control master advertises its metadata.
+	kMuxHelloExtTssh = "tssh@trzsz.github.io"
+
+	// kMuxTsshProtocolVersion is the version of the tssh-specific mux hello extension protocol.
+	kMuxTsshProtocolVersion uint32 = 1
+
+	// kMuxTsshTransportTCP identifies a tssh control master using TCP transport.
+	kMuxTsshTransportTCP = "TCP"
+
+	// kMuxTsshTransportUDP identifies a tssh control master using UDP transport.
+	kMuxTsshTransportUDP = "UDP"
+
+	// kMuxTrzszOptionsEnvPrefix is the prefix of the hyphenated environment
+	// variable used to pass per-session trzsz options to a tssh control master.
+	kMuxTrzszOptionsEnvPrefix = "TRZSZ-SSH-TRZSZ-OPTIONS="
+)
+
+// OpenSSH mux protocol constants.
 // See https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.mux
 const (
 	kMuxProtocolVersion uint32 = 4
@@ -53,8 +83,22 @@ const (
 	kMuxSOk               uint32 = 0x80000001
 	kMuxSPermissionDenied uint32 = 0x80000002
 	kMuxSFailure          uint32 = 0x80000003
+	kMuxSExitMessage      uint32 = 0x80000004
 	kMuxSAlive            uint32 = 0x80000005
+	kMuxSSessionOpened    uint32 = 0x80000006
+	kMuxSRemotePort       uint32 = 0x80000007
+	kMuxSTtyAllocFail     uint32 = 0x80000008
 	kMuxSProxy            uint32 = 0x8000000f
+
+	kMuxFwdLocal   uint32 = 1
+	kMuxFwdRemote  uint32 = 2
+	kMuxFwdDynamic uint32 = 3
+
+	// kMuxFwdUnixPort marks a unix socket path in the port field of MUX_C_OPEN_FWD ((u32)-2).
+	kMuxFwdUnixPort uint32 = 0xfffffffe
+
+	// kMuxEscapeCharNone is the escape char value meaning "none" in MUX_C_NEW_SESSION.
+	kMuxEscapeCharNone uint32 = 0xffffffff
 
 	// kMuxHandshakeTimeout bounds the mux handshake and control commands.
 	kMuxHandshakeTimeout = 10 * time.Second
@@ -66,11 +110,6 @@ const (
 	kMuxChannelWindowSize uint32 = 2 * 1024 * 1024
 	// kMuxChannelMaxPacket is the maximum channel data packet size we accept and send.
 	kMuxChannelMaxPacket uint32 = 32 * 1024
-
-	// kMuxUdpModeRequest is the ssh global request a tssh slave sends to probe whether
-	// the control master is a tssh UDP master (which replies success) or an OpenSSH
-	// master (which forwards the request to sshd, which replies failure).
-	kMuxUdpModeRequest = "udp-mode@trzsz.github.io"
 )
 
 // SSH connection protocol message numbers (RFC 4254).

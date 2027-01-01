@@ -68,15 +68,6 @@ func isUserValid(user string) bool {
 	return true
 }
 
-func isPortValid(port string) bool {
-	for _, ch := range port {
-		if ch < '0' || ch > '9' {
-			return false
-		}
-	}
-	return true
-}
-
 var getHostname = func() string {
 	hostname, err := os.Hostname()
 	if err != nil {
@@ -242,20 +233,17 @@ func expandTokensInternal(str string, param *sshParam, tokens string, captures m
 		case '%':
 			buf.WriteRune('%')
 		case 'h':
-			if !isHostValid(param.host) {
-				return "", fmt.Errorf("host [%s] contains invalid characters", param.host)
+			if !isHostValid(param.serverHost) {
+				return "", fmt.Errorf("host [%s] contains invalid characters", param.serverHost)
 			}
-			writeValue(param.host)
+			writeValue(param.serverHost)
 		case 'p':
-			if !isPortValid(param.port) {
-				return "", fmt.Errorf("port [%s] contains invalid characters", param.port)
-			}
-			writeValue(param.port)
+			writeValue(strconv.Itoa(param.serverPort))
 		case 'r':
-			if !isUserValid(param.user) {
-				return "", fmt.Errorf("user [%s] contains invalid characters", param.user)
+			if !isUserValid(param.loginUser) {
+				return "", fmt.Errorf("user [%s] contains invalid characters", param.loginUser)
 			}
-			writeValue(param.user)
+			writeValue(param.loginUser)
 		case 'n':
 			if !isHostValid(param.args.Destination) {
 				return "", fmt.Errorf("destination [%s] contains invalid characters", param.args.Destination)
@@ -280,21 +268,21 @@ func expandTokensInternal(str string, param *sshParam, tokens string, captures m
 			}
 			writeValue(localUser)
 		case 'j':
-			if len(param.proxies) > 0 {
+			if len(param.proxyHosts) > 0 {
 				if !supportsTokenJ() {
 					return "", fmt.Errorf("local OpenSSH client [%s] is too old; %%j is not supported for compatibility", openSshPath)
 				}
-				proxy := jumpHostOf(param.proxies[len(param.proxies)-1])
+				proxy := jumpHostOf(param.proxyHosts[len(param.proxyHosts)-1])
 				if !isHostValid(proxy) {
 					return "", fmt.Errorf("proxy [%s] contains invalid characters", proxy)
 				}
 				writeValue(proxy)
 			}
 		case 'C':
-			hashStr := fmt.Sprintf("%s%s%s%s", getHostname(), param.host, param.port, param.user)
+			hashStr := fmt.Sprintf("%s%s%d%s", getHostname(), param.serverHost, param.serverPort, param.loginUser)
 			// OpenSSH 9.6 and later include the jump host in the %C hash.
-			if len(param.proxies) > 0 && supportsTokenJ() {
-				hashStr += jumpHostOf(param.proxies[len(param.proxies)-1])
+			if len(param.proxyHosts) > 0 && supportsTokenJ() {
+				hashStr += jumpHostOf(param.proxyHosts[len(param.proxyHosts)-1])
 			}
 			writeValue(fmt.Sprintf("%x", sha1.Sum([]byte(hashStr))))
 		case 'k':

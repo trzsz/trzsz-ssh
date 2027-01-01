@@ -29,6 +29,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -60,7 +61,7 @@ func writeKnownHostsTestFile(t *testing.T, dir, name, content string) string {
 
 func checkKnownHostsTestKey(db *knownhosts.HostKeyDB, host string, port int, key ssh.PublicKey) error {
 	return db.HostKeyCallback()(net.JoinHostPort(host, strconv.Itoa(port)),
-		&net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: port}, key)
+		net.TCPAddrFromAddrPort(netip.AddrPortFrom(netip.MustParseAddr("192.0.2.1"), uint16(port))), key)
 }
 
 func TestKnownHostsDBIgnoresMalformedEntries(t *testing.T) {
@@ -113,7 +114,7 @@ func TestKnownHostsDBPreservesEnhancedMatching(t *testing.T) {
 	db, err := knownhosts.NewDB(path)
 	require.NoError(t, err)
 	assert.NoError(t, db.HostKeyCallback()("wild.example.com:2222",
-		&net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 2222}, key))
+		net.TCPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.1:2222")), key))
 	assert.NoError(t, checkKnownHostsTestKey(db, hashedHost, 22, key))
 	assert.Contains(t, db.HostKeyAlgorithms("cert.example:22"), ssh.CertAlgoED25519v01)
 
@@ -143,12 +144,12 @@ func TestHostKeyCallbackCreatesMissingUserKnownHostsFile(t *testing.T) {
 			"stricthostkeychecking": {"no"},
 		}},
 	}
-	param := &sshParam{args: args, addr: "example.test:22"}
+	param := &sshParam{args: args, serverAddr: "example.test:22"}
 	callback, _, err := getHostKeyCallback(param)
 	require.NoError(t, err)
 
 	key := newKnownHostsTestKey(t)
-	require.NoError(t, callback("example.test:22", &net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 22}, key))
+	require.NoError(t, callback("example.test:22", net.TCPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.1:22")), key))
 
 	content, err := os.ReadFile(knownHostsPath)
 	require.NoError(t, err)
@@ -160,6 +161,8 @@ func TestHostKeyCallbackCreatesMissingUserKnownHostsFile(t *testing.T) {
 }
 
 func TestRemoveHostKeyKeepsMarkerLines(t *testing.T) {
+	defer suppressStderr(t)()
+
 	key := newKnownHostsTestKey(t)
 	revokedKey := newKnownHostsTestKey(t)
 	kept := []string{
@@ -170,7 +173,7 @@ func TestRemoveHostKeyKeepsMarkerLines(t *testing.T) {
 	content := knownhosts.Line([]string{"example.test"}, key) + "\n" + strings.Join(kept, "\n") + "\n"
 	path := writeKnownHostsTestFile(t, t.TempDir(), "known_hosts", content)
 
-	require.NoError(t, removeHostKey(path, &sshParam{addr: "example.test:22"}))
+	require.NoError(t, removeHostKey(path, &sshParam{serverAddr: "example.test:22"}))
 
 	after, err := os.ReadFile(path)
 	require.NoError(t, err)

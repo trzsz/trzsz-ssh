@@ -1,6 +1,6 @@
 % TSSH(1)
 % Lonny Wong
-% December 27, 2026
+% January 1, 2027
 
 ---
 footer: tssh
@@ -13,20 +13,21 @@ tssh - Highly OpenSSH-compatible SSH client with extended features
 
 # SYNOPSIS
 
-**tssh** [**-h**&nbsp;|&nbsp;**\--help**] [**-46AafgMNnsTtVvXxY**] [**-c**&nbsp;*cipher_spec*]
-  [**-D**&nbsp;*bind_spec*]... [**-F**&nbsp;*configfile*] [**-i**&nbsp;*identity_file*]...
-  [**-J**&nbsp;*destination*] [**-l**&nbsp;*login_name*] [**-L**&nbsp;*forward_spec*]...
-  [**-O**&nbsp;*ctl_cmd*] [**-o**&nbsp;*key=value*]... [**-p**&nbsp;*port*]
-  [**-R**&nbsp;*forward_spec*]... [**-S**&nbsp;*ctl_path*] [**-W**&nbsp;*host:port*]
-  [**\--attach**] [**\--client**] [**\--debug**] [**\--dns**&nbsp;*server*]
-  [**\--download-path**&nbsp;*path*] [**\--dragfile**] [**\--enc-secret**]
-  [**\--install-path**&nbsp;*path*] [**\--install-trzsz**] [**\--install-tsshd**] [**\--kcp**]
-  [**\--list-hosts**] [**\--new-host**] [**\--quic**] [**\--reconnect**] [**\--relay**]
-  [**\--remove-host-key**] [**\--tcp**] [**\--tracelog**] [**\--trzsz-bin-path**&nbsp;*path*]
-  [**\--trzsz-version**&nbsp;*version*] [**\--tsshd-bin-path**&nbsp;*path*]
-  [**\--tsshd-path**&nbsp;*path*] [**\--tsshd-port**&nbsp;*port-spec*]
-  [**\--tsshd-version**&nbsp;*version*] [**\--udp**] [**\--upload-file**&nbsp;*path*]...
-  [**\--zmodem**] [*destination*&nbsp;[*command*&nbsp;[*argument*&nbsp;...]]]
+**tssh** [**-h**&nbsp;|&nbsp;**\--help**] [**-46AafGgMNnsTtVvXxY**] [**-c**&nbsp;*cipher_spec*]
+   [**-D**&nbsp;*bind_spec*]... [**-e**&nbsp;*escape_char*] [**-F**&nbsp;*config_file*]
+   [**-i**&nbsp;*identity_file*]... [**-J**&nbsp;*destination*] [**-L**&nbsp;*forward_spec*]...
+   [**-l**&nbsp;*login_name*] [**-O**&nbsp;*ctl_cmd*] [**-o**&nbsp;*key=value*]... [**-p**&nbsp;*port*]
+   [**-R**&nbsp;*forward_spec*]... [**-S**&nbsp;*ctl_path*] [**-W**&nbsp;*host:port*]
+   [**\--attach**] [**\--client**] [**\--debug**] [**\--debug-file**&nbsp;*path*]
+   [**\--dns**&nbsp;*server*] [**\--download-path**&nbsp;*path*] [**\--dragfile**] [**\--enc-secret**]
+   [**\--ex-config**&nbsp;*path*] [**\--install-path**&nbsp;*path*] [**\--install-trzsz**]
+   [**\--install-tsshd**] [**\--kcp**] [**\--list-hosts**] [**\--new-host**]
+   [**\--quic**] [**\--reconnect**] [**\--relay**] [**\--remove-host-key**]
+   [**\--tcp**] [**\--tracelog**] [**\--trzsz-bin-path**&nbsp;*path*]
+   [**\--trzsz-version**&nbsp;*version*] [**\--tsshd-bin-path**&nbsp;*path*]
+   [**\--tsshd-path**&nbsp;*path*] [**\--tsshd-port**&nbsp;*port-spec*]
+   [**\--tsshd-version**&nbsp;*version*] [**\--udp**] [**\--upload-file**&nbsp;*path*]...
+   [**\--zmodem**] [*destination*&nbsp;[*command*&nbsp;[*argument*&nbsp;...]]]
 
 # DESCRIPTION
 
@@ -90,13 +91,19 @@ The positional arguments are:
     The TCP form is **[bind_addr:]port**. This option may be specified
     more than once.
 
-**-F** *configfile*
+**-e** *escape_char*
+:   Set the console escape character. The default is **~**.
+
+**-F** *config_file*
 :   Use an alternative per-user SSH configuration file instead of the
     default. This command-line option takes precedence over **ConfigPath**
     in the tssh configuration file.
 
 **-f**
 :   Run **tssh** in the background. This option implies **-n**.
+
+**-G**
+:   Show the host configuration and exit.
 
 **-g**
 :   Allow remote hosts to connect to locally forwarded ports.
@@ -124,7 +131,7 @@ The positional arguments are:
 :   Log in to the remote machine using the specified user name.
 
 **-M**
-:   Enable master mode for connection multiplexing.
+:   Enable master mode for connection sharing.
 
 **-N**
 :   Do not execute a remote command. This is useful for port forwarding
@@ -134,9 +141,9 @@ The positional arguments are:
 :   Do not read from standard input.
 
 **-O** *ctl_cmd*
-:   Send a control command to a multiplexing master. **tssh** supports all
-    control command words supported by OpenSSH. The commands available
-    depend on the OpenSSH version.
+:   Send a control command to a multiplexing master. For TCP masters,
+    **tssh** supports the same control commands as OpenSSH. UDP masters
+    support **check**, **exit**, **stop**, **forward**, and **cancel**.
 
 **-o** *key*=*value*
 :   Set an OpenSSH configuration option or a tssh-specific configuration
@@ -172,23 +179,27 @@ The positional arguments are:
 :   Specify the control socket path for connection multiplexing.
 
 **-s**
-:   Request invocation of a remote subsystem.
+:   Request invocation of a remote subsystem. The subsystem name must be
+    specified as the remote command. This option cannot be combined with
+    **-N** or **-W**.
 
 **-T**
 :   Disable pseudo-terminal allocation.
 
 **-t**
-:   Force pseudo-terminal allocation.
-
-**-v**
-:   Show the short version number and exit.
+:   Request pseudo-terminal allocation.
 
 **-V**
 :   Show detailed version information and exit.
 
+**-v**
+:   Show the short version number and exit.
+
 **-W** *host*:*port*
 :   Forward standard input and standard output to the specified host and
     port on the remote side. This is commonly used with **ProxyCommand**.
+    This option sets **ClearAllForwardings** to **yes** unless
+    **ClearAllForwardings** is explicitly set with **-o** on the command line.
 
 **-X**
 :   Enable untrusted X11 forwarding.
@@ -201,9 +212,6 @@ The positional arguments are:
 
 ## tssh-specific options
 
-**-h**, **\--help**
-:   Show help and exit.
-
 **\--attach**
 :   Attach to an existing UDP session. This option implies `--udp`.
 
@@ -213,6 +221,10 @@ The positional arguments are:
 **\--debug**
 :   Enable verbose debugging output, equivalent to the verbosity of
     OpenSSH **-vvv**.
+
+**\--debug-file** *path*
+:   Write debug logs to the specified file. This option also enables
+    **\--debug**.
 
 **\--dns** `[udp://|tcp://]host[:port]`
 :   Use the specified DNS server instead of the system resolver. The
@@ -231,6 +243,12 @@ The positional arguments are:
 :   Obfuscate a secret for use in the tssh configuration. This is not
     secure encryption and must not be used as a substitute for protecting
     the configuration file and its contents.
+
+**\--ex-config** *path*
+:   Use an alternative tssh extended configuration file.
+
+**-h**, **\--help**
+:   Show help and exit.
 
 **\--install-path** *path*
 :   Set the remote installation directory used by `--install-trzsz` and
@@ -354,7 +372,8 @@ The following settings are supported:
 
 **ExConfigPath**
 :   Path to the tssh extended configuration file. The default is
-    **~/.ssh/password**. See **FILES** for its scope and precedence.
+    **~/.ssh/password**. The **--ex-config** command-line option selects an
+    alternative file. See **FILES** for its scope and precedence.
 
 **UseOpenSSHConfig**
 :   When set to **yes**, use **ssh -G** to evaluate the OpenSSH
@@ -468,8 +487,10 @@ configuration files and any commands that retrieve secrets.
 
 **Expect** and **CtrlExpect** directives automate responses to interactive
 prompts. The **CtrlExpect** family has the same directives with a **Ctrl**
-prefix and is used when the connection is handled by a multiplexing control
-master. The **N** suffix is the one-based interaction step number.
+prefix and is used to handle authentication prompts while a new OpenSSH
+control master is logging in. This applies in non-UDP mode when
+**ControlMasterBackend** is set to **openssh**. The **N** suffix is the
+one-based interaction step number.
 
 - **ExpectCount**: Number of prompt/response steps. The default is **0**
   (disabled).
@@ -570,24 +591,30 @@ expressions. Use **%%** for a literal percent sign.
 
 ### Other
 
+**ConsoleEscapeTime**
+:   Number of seconds within which the **~** escape character must be
+    entered after pressing Enter to open the tssh console. The default is
+    **1** second; set to **0** to disable the console shortcut.
+
+**ControlMasterBackend**
+:   Select the program that provides a newly created control master in
+    non-UDP mode. The default is **tssh**. Set this directive to **openssh**
+    to use a separate OpenSSH process. This setting affects only newly
+    created masters and does not replace an existing master.
+
 **DnsSrvName**
 :   Resolve the specified DNS SRV name to obtain the connection hostname
     and port. The SRV lookup uses the SSH service record `_ssh._tcp`.
+
+**EnableOSC52**
+:   Set to **yes** to allow remote applications to update the local
+    clipboard using OSC 52 escape sequences.
 
 **ServerAliveAlways**
 :   Set to **yes** to send a keep-alive request at every
     **ServerAliveInterval**, even when data has recently been received from
     the server. By default, keep-alives follow the standard OpenSSH behavior
     and are sent only after a period with no received data.
-
-**ConsoleEscapeTime**
-:   Number of seconds within which the **~** escape character must be
-    entered after pressing Enter to open the tssh console. The default is
-    **1** second; set to **0** to disable the console shortcut.
-
-**EnableOSC52**
-:   Set to **yes** to allow remote applications to update the local
-    clipboard using OSC 52 escape sequences.
 
 # UDP MODE
 
@@ -670,18 +697,90 @@ made attachable for later logins. **UdpSessionName** selects the session name:
 if a session with that name exists, **tssh** attaches to it; otherwise, a new
 session with that name is created.
 
+# CONNECTION MULTIPLEXING
+
+Connection multiplexing allows multiple sessions to share a master connection.
+Use **-M** and **-S** to start a master explicitly, or configure
+**ControlMaster auto** and **ControlPath** in the SSH configuration to create
+and reuse a master automatically. The transport mode used when creating a
+new master determines whether it is a UDP or non-UDP master. UDP masters are
+provided by **tssh**. For newly created non-UDP masters,
+**ControlMasterBackend** determines whether **tssh** or OpenSSH provides
+the master. Configure **ControlPersist** to keep the master running after
+the initial client exits, allowing subsequent connections to reuse it.
+
 ## UDP multiplexing
 
-In UDP mode, **tssh** provides its own connection multiplexing. The first
-connection can run as a master with **-M** and **-S**; later **tssh**
-connections can reuse that UDP connection. OpenSSH clients, including
-**ssh**, **scp**, and **rsync**, cannot connect to a UDP master. **ControlPersist**
-is not supported in UDP mode. Through a UDP control socket, X11 forwarding, SSH agent forwarding, and UDP
-port forwarding are not supported. A remote forwarding request that asks
-the server to allocate the listening port automatically (port **0**) is not
-supported through the UDP control socket.
+In UDP mode, **tssh** provides its own connection multiplexing. Use **-M** and
+**-S** to start a master explicitly, or configure **ControlMaster auto** and
+**ControlPath** to create a master on the first login and reuse it for later
+connections.
 
-## UDP port forwarding
+When a **tssh** client creates a master on its first login in UDP mode,
+either explicitly with **-M** or automatically through **ControlMaster auto**
+and **ControlPath**, it establishes an SSH connection and starts one **tsshd**
+process on the destination host. The master then handles subsequent **tssh**
+and OpenSSH clients, including **ssh**, **scp**, and **rsync**, that use the same
+**ControlPath**.
+These clients share that **tsshd** process and UDP connection, so they do not
+need another SSH login or another **tsshd** process. Passenger mode is used by
+default: clients pass the file descriptors needed for each session to the
+master, which handles the session. OpenSSH clients can also use the features
+of **tssh**'s UDP mode through this master.
+
+If the **ControlPath** is already occupied by an OpenSSH master, a UDP-mode
+**tssh** client can reuse the OpenSSH master's SSH connection to start
+**tsshd** on the remote host. However, the OpenSSH master does not manage or
+share that **tsshd** process or its UDP connection. Each UDP-mode **tssh**
+session starts its own **tsshd** process and uses its own UDP connection.
+
+If the **ControlPath** is already occupied by a **tssh** master created by a
+login in non-UDP mode, a UDP-mode **tssh** client can reuse that master's SSH
+connection to start **tsshd** on the remote host. However, the existing master
+does not become a UDP master and does not manage or share that **tsshd**
+process or its UDP connection. Each UDP-mode **tssh** session starts its own
+**tsshd** process and uses its own UDP connection.
+
+When a UDP-mode session reuses a non-UDP master through a jump host, whether
+an OpenSSH master or a **tssh** master created in non-UDP mode, **tssh** starts
+an additional **tsshd** process on the jump host to forward UDP traffic to the
+destination host. This additional process is not needed when the session
+reuses a UDP-mode **tssh** master.
+
+For example, start a UDP master and use it from both **tssh** and OpenSSH:
+
+```sh
+tssh --udp -M -S ~/.ssh/ctl-%C host
+tssh -S ~/.ssh/ctl-%C host
+ssh -S ~/.ssh/ctl-%C host
+tssh -O check -S ~/.ssh/ctl-%C host
+```
+
+## TCP multiplexing
+
+When a new master is needed for a TCP connection and the **ControlPath**
+is not already in use, **tssh** provides the master by default unless
+**ControlMasterBackend** is set to **openssh**. Subsequent **tssh** and OpenSSH
+clients can reuse the connection through the same **ControlPath**. The **tssh**
+master creates sessions and handles the tssh-specific features it supports
+within the master process, so both **tssh** and OpenSSH clients can use those
+features through the shared master.
+
+If the **ControlPath** is already occupied by an OpenSSH master, **tssh**
+reuses its existing SSH connection without performing another SSH login. For
+sessions that do not use tssh-specific features, **tssh** uses Passenger mode
+and lets the OpenSSH master handle the session. For sessions that use
+tssh-specific features, such as trzsz file transfer, **tssh** uses Proxy
+mode: the OpenSSH master provides the SSH transport channel, while the **tssh**
+client establishes and handles the session itself.
+
+To use OpenSSH instead of **tssh** for a newly created master, set
+**ControlMasterBackend** to **openssh** in non-UDP mode. **tssh** then starts
+a separate OpenSSH process as the master. The resulting master can be used
+like an existing OpenSSH master. **ControlMasterBackend** affects only newly
+created masters and does not replace an existing master.
+
+# UDP PORT FORWARDING
 
 UDP port forwarding is available only when **tssh** is running in UDP mode.
 The **-L** and **-R** command-line options accept UDP forwarding specifications
@@ -727,8 +826,8 @@ and defaults to **5 minutes**.
 
 **~/.ssh/password**
 :   Default tssh extended configuration file, configurable with
-    **ExConfigPath**. This file is not a general-purpose OpenSSH
-    configuration file; ordinary SSH settings such as **HostName**,
+    **ExConfigPath** or **--ex-config**. This file is not a general-purpose
+    OpenSSH configuration file; ordinary SSH settings such as **HostName**,
     **User**, and **Port** are not read from it. Tssh-specific directives
     may also be placed in **~/.ssh/config** (prefix them with **#!!** to
     keep the file compatible with OpenSSH). For a single-value tssh
@@ -790,4 +889,3 @@ Download files from the remote host using **tsz**:
 The full documentation is available in **README.en.md** and **README.cn.md**
 in the source repository, and at
 <https://trzsz.github.io/tssh>.
-

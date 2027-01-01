@@ -36,13 +36,14 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
-	"github.com/charmbracelet/x/ansi"
 	"github.com/creack/pty"
 	"golang.org/x/crypto/ssh"
 )
@@ -51,64 +52,67 @@ const kOpenSSH = "ssh"
 
 type controlMaster struct {
 	path    string
+	socket  string
 	args    []string
 	cmd     *exec.Cmd
 	ptmx    *os.File
+	stdin   io.Closer
 	stdout  io.ReadCloser
 	stderr  io.ReadCloser
 	exited  atomic.Bool
 	success atomic.Bool
+	persist bool
+	waitErr error
 }
 
-func (c *controlMaster) handleStderr() {
+func (c *controlMaster) closeStdin() {
+	if c.stdin != nil {
+		_ = c.stdin.Close()
+	}
+}
+
+func (c *controlMaster) closePtmx() {
+	if c.ptmx != nil {
+		_ = c.ptmx.Close()
+	}
+}
+
+func (c *controlMaster) handleStderr(startupDone <-chan struct{}) {
 	go func() {
 		defer func() { _ = c.stderr.Close() }()
-		var output []string
+		var lastOutput string
 		scanner := bufio.NewScanner(c.stderr)
 		for scanner.Scan() {
 			out := scanner.Text()
-			if c.success.Load() {
-				continue
+			if !c.success.Load() && !strings.HasPrefix(out, "debug") {
+				lastOutput = out
 			}
-			if strings.HasPrefix(out, "debug") {
-				fmt.Fprintf(os.Stderr, "%s\r\n", out)
-			} else {
-				output = append(output, out)
-			}
+			debug("[OpenSSH] %s", out)
 		}
-		if !c.success.Load() {
-			for _, out := range output {
-				warning("%s", out)
-			}
+
+		// Wait until the control master startup result is known.
+		<-startupDone
+
+		if !c.success.Load() && lastOutput != "" {
+			warning("OpenSSH control master stderr: %s", lastOutput)
 		}
 	}()
 }
 
-func (c *controlMaster) handleStdout() <-chan error {
-	doneCh := make(chan error, 1)
+func (c *controlMaster) handleStdout() {
 	go func() {
 		defer func() { _ = c.stdout.Close() }()
-		defer close(doneCh)
-		buf := make([]byte, 1000)
+		buf := make([]byte, 4096)
 		for {
 			n, err := c.stdout.Read(buf)
-			if err != nil || n <= 0 {
-				doneCh <- fmt.Errorf("read stdout failed: %v", err)
+			if n > 0 && enableDebugLogging {
+				debug("OpenSSH control master stdout: %s", strconv.QuoteToASCII(string(buf[:n])))
+			}
+			if err != nil {
 				return
 			}
-			out := strings.TrimSpace(ansi.Strip(string(buf[:n])))
-			if out == "" {
-				continue
-			}
-			if out == "ok" {
-				doneCh <- nil
-			} else {
-				doneCh <- fmt.Errorf("control master stdout invalid: %v", strconv.QuoteToASCII(string(buf[:n])))
-			}
-			return
 		}
 	}()
-	return doneCh
 }
 
 func (c *controlMaster) fillPassword(param *sshParam, expectCount int) (cancel context.CancelFunc) {
@@ -137,21 +141,27 @@ func (c *controlMaster) fillPassword(param *sshParam, expectCount int) (cancel c
 }
 
 func (c *controlMaster) checkExit() <-chan struct{} {
-	exitCh := make(chan struct{}, 1)
+	exitCh := make(chan struct{})
 	go func() {
 		defer close(exitCh)
-		_ = c.cmd.Wait()
+
+		c.waitErr = c.cmd.Wait()
 		c.exited.Store(true)
-		if c.ptmx != nil {
-			_ = c.ptmx.Close()
-		}
-		exitCh <- struct{}{}
+
+		c.closePtmx()
+		c.closeStdin()
 	}()
 	return exitCh
 }
 
-func (c *controlMaster) start(param *sshParam) error {
-	var err error
+func (c *controlMaster) start(param *sshParam) (err error) {
+	defer func() {
+		if err != nil {
+			c.closePtmx()
+			c.closeStdin()
+		}
+	}()
+
 	c.cmd = exec.Command(c.path, c.args...)
 	expectCount := getExpectCount(param.args, "Ctrl")
 	if expectCount > 0 {
@@ -159,92 +169,361 @@ func (c *controlMaster) start(param *sshParam) error {
 			Setsid:  true,
 			Setctty: true,
 		}
-		pty, tty, err := pty.Open()
+		ptyFile, ttyFile, err := pty.Open()
 		if err != nil {
 			return fmt.Errorf("open pty failed: %v", err)
 		}
-		defer func() { _ = tty.Close() }()
-		c.cmd.Stdin = tty
-		c.ptmx = pty
+		defer func() { _ = ttyFile.Close() }()
+		c.cmd.Stdin = ttyFile
+		c.ptmx = ptyFile
 		cancel := c.fillPassword(param, expectCount)
 		defer cancel()
+	} else if !c.persist {
+		// Non-persistent masters use a temporary shell session to keep the
+		// OpenSSH process in the foreground until tssh closes this pipe.
+		c.stdin, err = c.cmd.StdinPipe()
+		if err != nil {
+			return fmt.Errorf("stdin pipe failed: %v", err)
+		}
 	}
-
-	stdoutReader, stdoutWriter, err := os.Pipe()
-	if err != nil {
-		return fmt.Errorf("stdout pipe failed: %v", err)
-	}
-	defer func() { _ = stdoutWriter.Close() }() // Close the parent's write end to allow EOF.
-	c.stdout, c.cmd.Stdout = stdoutReader, stdoutWriter
 
 	stderrReader, stderrWriter, err := os.Pipe()
 	if err != nil {
-		_ = stdoutReader.Close()
 		return fmt.Errorf("stderr pipe failed: %v", err)
 	}
 	defer func() { _ = stderrWriter.Close() }() // Close the parent's write end to allow EOF.
 	c.stderr, c.cmd.Stderr = stderrReader, stderrWriter
 
+	if enableDebugLogging {
+		stdoutReader, stdoutWriter, err := os.Pipe()
+		if err != nil {
+			_ = c.stderr.Close()
+			return fmt.Errorf("stdout pipe failed: %v", err)
+		}
+		defer func() { _ = stdoutWriter.Close() }() // Close the parent's write end to allow EOF.
+		c.stdout, c.cmd.Stdout = stdoutReader, stdoutWriter
+	}
+
 	if err := c.cmd.Start(); err != nil {
-		_ = stdoutReader.Close()
-		_ = stderrReader.Close()
-		return fmt.Errorf("control master start failed: %v", err)
+		if c.stdout != nil {
+			_ = c.stdout.Close()
+		}
+		_ = c.stderr.Close()
+		return fmt.Errorf("OpenSSH control master start failed: %v", err)
 	}
 
 	intCh := make(chan os.Signal, 1)
 	signal.Notify(intCh, os.Interrupt)
 	defer func() { signal.Stop(intCh); close(intCh) }()
 
-	c.handleStderr()
-	exitCh := c.checkExit()
-	doneCh := c.handleStdout()
+	if c.stdout != nil {
+		c.handleStdout()
+	}
 
+	startupDone := make(chan struct{})
+	defer close(startupDone)
+	c.handleStderr(startupDone)
+
+	exitCh := c.checkExit()
 	defer func() {
-		if !c.exited.Load() {
-			addOnExitFunc(func() { c.quit(exitCh) })
+		if !c.success.Load() {
+			c.abort(exitCh)
+			return
+		}
+		if !c.persist && !c.exited.Load() {
+			addOnExitFunc(func() { c.stop(exitCh) })
 		}
 	}()
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	readyCh := make(chan struct{})
+	readyCheckStarted := false
+	startReadyCheck := func() {
+		if readyCheckStarted {
+			return
+		}
+		readyCheckStarted = true
+
+		go func() {
+			ticker := time.NewTicker(100 * time.Millisecond)
+			defer ticker.Stop()
+
+			for {
+				select {
+				case <-ticker.C:
+					if !isFileExist(c.socket) {
+						continue
+					}
+
+					// The socket file may appear before the OpenSSH control master is ready to complete the mux
+					// hello exchange. Keep retrying until the handshake succeeds or the context is canceled.
+					client, err := dialMuxMaster(c.socket, time.Second)
+					if err != nil {
+						debug("OpenSSH control socket [%s] is not ready yet: %v", c.socket, err)
+						continue
+					}
+
+					// The hello exchange succeeded, so the control socket is ready.
+					_ = client.conn.Close()
+					if ctx.Err() == nil {
+						close(readyCh)
+					}
+					return
+
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
+
+	// Non-persistent masters remain in the foreground, so check readiness
+	// while waiting for the SSH process to exit.
+	if !c.persist {
+		startReadyCheck()
+	}
+
+	var timeoutCh <-chan time.Time
 	for {
 		select {
-		case err := <-doneCh:
-			if err != nil {
-				return err
+		case <-exitCh:
+			// A closed channel remains readable, so handle it only once.
+			exitCh = nil
+
+			if c.waitErr != nil {
+				return fmt.Errorf("OpenSSH control master process exited before its control socket became ready: %v", c.waitErr)
 			}
+			if !c.persist {
+				return errors.New("OpenSSH control master process exited before its control socket became ready")
+			}
+
+			// With ControlPersist and -N, the foreground process exits after
+			// daemonizing. Start checking the background master only now.
+			startReadyCheck()
+			timeoutCh = time.After(5 * time.Second)
+
+		case <-intCh:
+			return errors.New("interrupted while starting OpenSSH control master")
+
+		case <-timeoutCh:
+			return errors.New("OpenSSH control master socket did not become ready after daemonization")
+
+		case <-readyCh:
 			c.success.Store(true)
 			return nil
-		case <-exitCh:
-			return errors.New("control master process exited")
-		case <-intCh:
-			c.quit(exitCh)
-			return errors.New("user interrupt control master")
 		}
 	}
 }
 
-func (c *controlMaster) quit(exitCh <-chan struct{}) {
+// stopHelperSession sends EOF to the session used to start the OpenSSH control master.
+// OpenSSH then manages the control master's lifetime based on whether mux
+// sessions are active and on the configured ControlPersist setting.
+func (c *controlMaster) stopHelperSession() {
+	if c.persist {
+		return
+	}
+
+	if c.ptmx != nil {
+		// Send VEOF to the pty slave through its master.
+		// Keep the pty master open until the OpenSSH process exits.
+		_, _ = c.ptmx.Write([]byte{0x04})
+		return
+	}
+
+	c.closeStdin()
+}
+
+func (c *controlMaster) stop(exitCh <-chan struct{}) {
 	if c.exited.Load() {
 		return
 	}
-	_ = c.cmd.Process.Signal(syscall.SIGINT)
-	timer := time.AfterFunc(500*time.Millisecond, func() {
-		_ = c.cmd.Process.Kill()
-	})
+
+	intCh := make(chan os.Signal, 1)
+	signal.Notify(intCh, os.Interrupt)
+	defer signal.Stop(intCh)
+
+	c.stopHelperSession()
+
 	select {
-	case <-time.After(time.Second):
 	case <-exitCh:
+		return
+	case <-intCh:
+		warning("terminating OpenSSH control master")
+		c.abort(exitCh)
+		return
+	case <-time.After(time.Second):
 	}
-	timer.Stop()
+
+	warning("OpenSSH control master is still running, possibly serving other multiplexed sessions. " +
+		"Waiting for those sessions to finish. Press Ctrl+C to terminate it.")
+
+	select {
+	case <-exitCh:
+		return
+	case <-intCh:
+		warning("terminating OpenSSH control master")
+		c.abort(exitCh)
+	}
 }
 
-func startControlMaster(param *sshParam, sshPath string) error {
-	cmdArgs := []string{"-T", "-oRemoteCommand=none",
-		"-oConnectTimeout=" + strconv.Itoa(int(getConnectTimeout(param.args)/time.Second))}
+func (c *controlMaster) abort(exitCh <-chan struct{}) {
+	if c.exited.Load() {
+		return
+	}
+
+	_ = c.cmd.Process.Signal(syscall.SIGINT)
+
+	select {
+	case <-exitCh:
+	case <-time.After(500 * time.Millisecond):
+		_ = c.cmd.Process.Kill()
+		<-exitCh
+	}
+}
+
+// passedControlMasterOptionKeys lists SSH options that must be passed
+// to the OpenSSH control master because they affect connection setup,
+// authentication, or subsequent mux operations.
+var passedControlMasterOptionKeys = []string{
+	// Connection and routing.
+	"addressfamily",
+	"bindaddress",
+	"bindinterface",
+	"canonicaldomains",
+	"canonicalizefallbacklocal",
+	"canonicalizehostname",
+	"canonicalizemaxdots",
+	"canonicalizepermittedcnames",
+	"connectionattempts",
+	"hostname",
+	"ipqos",
+	"port",
+	"proxycommand",
+	"proxyjump",
+	"proxyusefdpass",
+	"user",
+
+	// Host key verification.
+	"casignaturealgorithms",
+	"checkhostip",
+	"globalknownhostsfile",
+	"hostkeyalgorithms",
+	"hostkeyalias",
+	"knownhostscommand",
+	"nohostauthenticationforlocalhost",
+	"revokedhostkeys",
+	"stricthostkeychecking",
+	"updatehostkeys",
+	"userknownhostsfile",
+	"verifyhostkeydns",
+
+	// User authentication.
+	"addkeystoagent",
+	"batchmode",
+	"certificatefile",
+	"enablesshkeysign",
+	"gssapiauthentication",
+	"gssapiclientidentity",
+	"gssapidelegatecredentials",
+	"gssapikeyexchange",
+	"gssapikexalgorithms",
+	"gssapirenewalforcesrekey",
+	"gssapiserveridentity",
+	"gssapitrustdns",
+	"hostbasedacceptedalgorithms",
+	"hostbasedauthentication",
+	"hostbasedkeytypes",
+	"identitiesonly",
+	"identityagent",
+	"identityfile",
+	"kbdinteractiveauthentication",
+	"kbdinteractivedevices",
+	"numberofpasswordprompts",
+	"passwordauthentication",
+	"pkcs11provider",
+	"preferredauthentications",
+	"pubkeyacceptedalgorithms",
+	"pubkeyacceptedkeytypes",
+	"pubkeyauthentication",
+	"securitykeyprovider",
+
+	// Encryption and key exchange.
+	"ciphers",
+	"compression",
+	"kexalgorithms",
+	"macs",
+	"rekeylimit",
+	"requiredrsasize",
+
+	// Connection lifetime and keepalives.
+	"channeltimeout",
+	"controlpersist",
+	"serveralivecountmax",
+	"serveraliveinterval",
+	"tcpkeepalive",
+
+	// Options used by the OpenSSH control master when handling forwarding requests.
+	"gatewayports",
+	"permitremoteopen",
+	"streamlocalbindmask",
+	"streamlocalbindunlink",
+
+	// Options used by the OpenSSH control master when handling passenger sessions.
+	"forwardagent",
+	"forwardx11",
+	"forwardx11timeout",
+	"forwardx11trusted",
+	"xauthlocation",
+	"sendenv",
+}
+
+func startControlMaster(param *sshParam) error {
+	sshPath, majorVersion, minorVersion, err := getOpenSSH()
+	if err != nil {
+		return fmt.Errorf("can't find openssh program: %v", err)
+	}
 
 	args := param.args
-	if args.Debug {
-		cmdArgs = append(cmdArgs, "-v")
+	cmdArgs := make([]string, 0, 20)
+
+	cmdArgs = append(cmdArgs,
+		"-T",
+		"-M",
+		"-S", param.ctrlSocket,
+		"-oPermitLocalCommand=no",
+		"-oClearAllForwardings=yes",
+		"-oConnectTimeout="+strconv.Itoa(int(getConnectTimeout(args)/time.Second)),
+	)
+
+	persist, _ := getControlPersist(args)
+	if persist {
+		// Let OpenSSH own the lifetime of a persistent master. With -N,
+		// ControlPersist daemonizes the master directly instead of creating
+		// a temporary shell session tied to tssh's lifetime.
+		cmdArgs = append(cmdArgs, "-N")
+	} else if majorVersion > 8 || majorVersion == 8 && minorVersion >= 7 {
+		cmdArgs = append(cmdArgs,
+			"-oStdinNull=no",
+			"-oSessionType=default",
+			"-oForkAfterAuthentication=no",
+		)
 	}
+	if majorVersion > 7 || majorVersion == 7 && minorVersion >= 6 {
+		cmdArgs = append(cmdArgs, "-oRemoteCommand=none")
+	}
+
+	if args.Debug {
+		switch strings.ToLower(getOptionConfig(args, "LogLevel")) {
+		case "debug3":
+			cmdArgs = append(cmdArgs, "-vvv")
+		case "debug2":
+			cmdArgs = append(cmdArgs, "-vv")
+		default:
+			cmdArgs = append(cmdArgs, "-v")
+		}
+	}
+
 	if args.IPv4Only {
 		cmdArgs = append(cmdArgs, "-4")
 	}
@@ -270,9 +549,6 @@ func startControlMaster(param *sshParam, sshPath string) error {
 			cmdArgs = append(cmdArgs, "-Y")
 		}
 	}
-	if args.ControlMaster {
-		cmdArgs = append(cmdArgs, "-M")
-	}
 
 	if args.LoginName != "" {
 		cmdArgs = append(cmdArgs, "-l", args.LoginName)
@@ -289,28 +565,12 @@ func startControlMaster(param *sshParam, sshPath string) error {
 	if args.ProxyJump != "" {
 		cmdArgs = append(cmdArgs, "-J", args.ProxyJump)
 	}
-	if args.ControlPath != "" {
-		cmdArgs = append(cmdArgs, "-S", args.ControlPath)
-	}
-
 	for _, identity := range args.Identity.values {
 		cmdArgs = append(cmdArgs, "-i", identity)
 	}
-	for _, b := range args.DynamicForward.binds {
-		cmdArgs = append(cmdArgs, "-D", b.argument)
-	}
-	for _, f := range args.LocalForward.cfgs {
-		cmdArgs = append(cmdArgs, "-L", f.argument)
-	}
-	for _, f := range args.RemoteForward.cfgs {
-		cmdArgs = append(cmdArgs, "-R", f.argument)
-	}
 
 	for key, values := range args.Option.options {
-		switch key {
-		case "remotecommand":
-			continue
-		default:
+		if slices.Contains(passedControlMasterOptionKeys, key) {
 			for _, value := range values {
 				cmdArgs = append(cmdArgs, fmt.Sprintf("-o%s=%s", key, value))
 			}
@@ -319,148 +579,220 @@ func startControlMaster(param *sshParam, sshPath string) error {
 
 	cmdArgs = append(cmdArgs, args.originalDest)
 
-	// 10 seconds is enough for tssh to connect
-	cmdArgs = append(cmdArgs, "echo ok; sleep 10")
-
 	if enableDebugLogging {
-		debug("control master: %s %s", sshPath, strings.Join(cmdArgs, " "))
+		debug("OpenSSH control master: %s %s", sshPath, strings.Join(cmdArgs, " "))
 	}
 
-	ctrlMaster := &controlMaster{path: sshPath, args: cmdArgs}
-	if err := ctrlMaster.start(param); err != nil {
-		return err
-	}
-	debug("start control master success")
-	return nil
+	return (&controlMaster{path: sshPath, socket: param.ctrlSocket, args: cmdArgs, persist: persist}).start(param)
 }
 
-// execControlCmd handles a multiplexing control command (`tssh -O <ctl_cmd>`).
-// `check`, `exit` and `stop` are handled by tssh itself and work with both tssh and
-// OpenSSH masters; other commands are passed to OpenSSH and its exit code is propagated.
-func execControlCmd(args *sshArgs, dest string) int {
-	switch strings.ToLower(args.ControlCmd) {
-	case "check", "exit", "stop":
-		args.Destination = dest
+// execControlCmd handles multiplexing control commands (`tssh -O <ctl_cmd>`).
+// It handles `check`, `exit`, `stop`, `forward`, and `cancel` itself using the
+// OpenSSH mux protocol, and delegates all other commands to the OpenSSH client.
+func execControlCmd(args *sshArgs) int {
+	switch ctlCmd := strings.ToLower(args.ControlCmd); ctlCmd {
+	case "check", "exit", "stop", "forward", "cancel":
 		param, err := getSshParam(args, false)
 		if err != nil {
 			warning("parse login param failed: %v", err)
 			return kExitCodeToolsError
 		}
-		ctrlPath := resolveControlPath(param)
-		if ctrlPath == "" {
-			warning("no ControlPath specified for [%s]", dest)
-			return kExitCodeToolsError
-		}
-		socket, err := resolveControlSocket(param, ctrlPath)
+		socket, err := resolveControlSocket(param)
 		if err != nil {
 			warning("resolve control socket failed: %v", err)
 			return kExitCodeToolsError
 		}
-		return muxControlCommand(socket, args.ControlCmd)
-	}
-
-	cmdArgs, err := replaceOrAppendDest(os.Args[1:], args.Destination, dest)
-	if err != nil {
-		warning("replace or append destination failed: %v", err)
-		return kExitCodeToolsError
-	}
-
-	sshPath, _, _, err := getOpenSSH()
-	if err != nil {
-		warning("can't find openssh program: %v", err)
-		return kExitCodeToolsError
-	}
-
-	cmd := exec.Command(sshPath, cmdArgs...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if enableDebugLogging {
-		debug("control command: %s %s", sshPath, strings.Join(cmdArgs, " "))
-	}
-
-	if err := cmd.Run(); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return exitErr.ExitCode()
+		if socket == "" {
+			warning("no ControlPath specified for [%s]", args.Destination)
+			return kExitCodeToolsError
 		}
-		warning("control command %v failed: %v", cmdArgs, err)
-		return kExitCodeToolsError
+		if ctlCmd == "forward" || ctlCmd == "cancel" {
+			return muxForwardCommand(socket, param, ctlCmd == "cancel")
+		}
+		return muxControlCommand(socket, ctlCmd)
 	}
 
-	return 0
+	return execOpenSSH(args, "control command")
 }
 
-func connectViaControl(param *sshParam) SshClient {
-	ctrlPath := resolveControlPath(param)
-	if ctrlPath == "" {
-		return nil
+var ctrlExpectObsoleteOnce sync.Once
+
+// warnObsoleteCtrlExpect warns once when the host still has `Ctrl`-prefixed expect options.
+// These options were used for the OpenSSH control master's password prompt and are now ignored.
+func warnObsoleteCtrlExpect(args *sshArgs) {
+	if getExOptionConfig(args, "CtrlExpectCount") == "" {
+		return
+	}
+	ctrlExpectObsoleteOnce.Do(func() {
+		warning("CtrlExpect* options are ignored by the tssh control master. " +
+			"Use Expect* options instead, or set ControlMasterBackend to openssh.")
+	})
+}
+
+// debugControlMasterLogin logs how the current SSH hop uses a control master,
+// including the login mode, control master backend, and transport protocol.
+func debugControlMasterLogin(param *sshParam, asPassenger bool, masterPid uint32) {
+	if !enableDebugLogging {
+		return
 	}
 
-	socket, err := resolveControlSocket(param, ctrlPath)
+	master := "OpenSSH"
+	if param.tsshMaster {
+		master = "tssh TCP"
+		if param.udpTransport {
+			master = "tssh UDP"
+		}
+	}
+
+	if asPassenger {
+		debug("login to [%s] as a passenger of the %s control master [%s] (pid %d)", param.args.Destination, master, param.ctrlSocket, masterPid)
+	} else {
+		debug("login to [%s] via proxy mode using the %s control master [%s] (pid %d)", param.args.Destination, master, param.ctrlSocket, masterPid)
+	}
+}
+
+// connectViaControlPath connects to the control master and returns a client
+// that shares the control master's upstream connection.
+func connectViaControlPath(param *sshParam) (SshClient, error) {
+	conn, err := net.DialTimeout("unix", param.ctrlSocket, time.Second)
 	if err != nil {
-		warning("resolve control socket failed: %v", err)
-		return nil
-	}
-
-	udp := param.udpMode != kUdpModeNo
-	master, auto := getControlMasterMode(param.args)
-
-	if master {
-		if isFileExist(socket) {
-			warning("control socket [%s] already exists, disabling multiplexing", socket)
-			return nil
-		}
-		// In UDP mode, tssh itself acts as the control master.
-		if udp {
-			param.muxMasterPath = socket
-			return nil
-		}
-	}
-
-	// In non-UDP mode, start an OpenSSH subprocess as the control master.
-	if !udp && (auto || master) {
-		sshPath, _, _, err := getOpenSSH()
-		if err != nil {
-			warning("can't find openssh program: %v", err)
-			return nil
-		}
-		if err := startControlMaster(param, sshPath); err != nil {
-			warning("start control master failed: %v", err)
-		}
-	}
-
-	debug("login to [%s] via control path: %s", param.args.Destination, socket)
-	conn, err := net.DialTimeout("unix", socket, time.Second)
-	if err != nil {
-		// In UDP auto mode, fall back to becoming the master if no usable master exists.
-		if udp && auto {
-			if removeStaleMuxSocket(socket) || !isFileExist(socket) {
-				param.muxMasterPath = socket
-			} else {
-				warning("control socket [%s] is not usable, disabling multiplexing: %v", socket, err)
-			}
-			return nil
-		}
-		warning("login to [%s] dial control path [%s] failed: %v", param.args.Destination, socket, err)
-		return nil
+		return nil, fmt.Errorf("dial [%s] failed: %v", param.ctrlSocket, err)
 	}
 
 	ncc, chans, reqs, err := ssh.NewControlClientConn(conn)
 	if err != nil {
 		_ = conn.Close()
-		warning("login to [%s] new conn from control path [%s] failed: %v", param.args.Destination, socket, err)
-		return nil
+		return nil, fmt.Errorf("new conn from control path [%s] failed: %v", param.ctrlSocket, err)
 	}
 
 	client := sshNewClient(ncc, chans, reqs)
-	debug("login to [%s] via control path [%s] success", param.args.Destination, socket)
 
-	if udp && isUdpMuxMaster(client) {
-		debug("control socket [%s] is a tssh UDP master", socket)
-		param.udpTransport = true
+	if enableDebugLogging {
+		dest := param.args.Destination
+		go func() {
+			// Log the underlying connection error for diagnosing EOF from channel operations.
+			err := client.Wait()
+			debug("connection to [%s] terminated: %T: %v", dest, err, err)
+		}()
 	}
 
-	return client
+	return client, nil
+}
+
+// handleControlMultiplexing resolves ControlPath and connects to an existing control
+// master or starts a new control master. It returns a control client when proxy
+// mode is required and handles passenger sessions, storing their exit codes in param.
+func handleControlMultiplexing(param *sshParam) (SshClient, error) {
+	var err error
+	param.ctrlSocket, err = resolveControlSocket(param)
+	if err != nil {
+		return nil, err
+	}
+	if param.ctrlSocket == "" {
+		// ControlPath=none explicitly disables multiplexing for this SSH hop.
+		return nil, nil
+	}
+
+	master, auto := getControlMasterMode(param.args)
+
+	if isFileExist(param.ctrlSocket) {
+		// The parent checks and cleans the target socket before starting a
+		// persist helper. If the socket exists now, another process may have
+		// claimed the path. Do not attach to it or remove it from the helper.
+		if muxPersistNotify != nil && !param.asProxy {
+			return nil, fmt.Errorf("control socket [%s] became occupied while starting the persistent control master", param.ctrlSocket)
+		}
+
+		// ControlMaster=yes: never reuse an existing control master or remove its socket.
+		if master {
+			warning("control socket [%s] already exists, disabling multiplexing", param.ctrlSocket)
+			return nil, nil
+		}
+
+		// ControlMaster=auto/no
+		mc, err := dialMuxMaster(param.ctrlSocket, time.Second)
+		if err != nil {
+			debug("control socket mux handshake with [%s] failed: %v", param.ctrlSocket, err)
+		} else {
+			// Prefer a passenger session when this hop can be handled by the control master.
+			if runAsMuxPassenger(mc, param); param.muxHandled {
+				return nil, nil
+			}
+
+			// If passenger mode is unavailable, try using the control master as a proxy.
+			if client, err := connectViaControlPath(param); err == nil {
+				param.controlClient, param.tsshMaster, param.udpTransport = true, mc.tsshMaster, mc.udpTransport
+				debugControlMasterLogin(param, false, mc.masterPID)
+				return client, nil
+			} else {
+				warning("login to [%s] via control path failed: %v", param.args.Destination, err)
+			}
+		}
+
+		// ControlMaster=auto: remove the socket only if it is confirmed stale.
+		if auto && !removeStaleMuxSocket(param.ctrlSocket) {
+			warning("control socket [%s] is not usable, disabling multiplexing", param.ctrlSocket)
+			return nil, nil
+		}
+	}
+
+	// ControlMaster=no: use an existing control master if available, but never create a new one.
+	if !master && !auto {
+		return nil, nil
+	}
+
+	// Start a control master according to the selected backend and persistence mode.
+	if param.udpMode == kUdpModeNo && strings.EqualFold(getExOptionConfig(param.args, "ControlMasterBackend"), "openssh") {
+		// OpenSSH backend: start an independent OpenSSH control master process.
+		if err := startControlMaster(param); err != nil {
+			warning("start OpenSSH control master [%s] failed: %v", param.ctrlSocket, err)
+			return nil, nil
+		}
+		debug("started OpenSSH control master for [%s] on [%s]", param.args.Destination, param.ctrlSocket)
+	} else if muxPersistNotify != nil {
+		// The persist helper hosts tssh control masters for its proxy chain instead of spawning nested tssh helpers.
+		// Hops configured to use OpenSSH are handled by the OpenSSH branch above.
+		param.asMuxMaster = true
+		warnObsoleteCtrlExpect(param.args)
+		return nil, nil
+	} else if persist, _ := getControlPersist(param.args); persist {
+		// tssh backend with ControlPersist: start a separate persist helper to host the tssh control master.
+		code, err := spawnMuxPersistMaster(param)
+		if err != nil {
+			if code != 0 {
+				// The helper has already reported its login failure through stderr.
+				param.muxHandled = true
+				param.muxExitCode = code
+				return nil, nil
+			}
+			warning("start persistent tssh control master [%s] failed: %v", param.ctrlSocket, err)
+			return nil, nil
+		}
+		debug("tssh control master for [%s] is running in background on [%s]", param.args.Destination, param.ctrlSocket)
+	} else {
+		// tssh backend without ControlPersist: let the current process become the tssh control master as part of its normal SSH login.
+		param.asMuxMaster = true
+		warnObsoleteCtrlExpect(param.args)
+		return nil, nil
+	}
+
+	// An independent control master has been started. Use it as a passenger or as a proxy client, just like an existing control master.
+	mc, err := dialMuxMaster(param.ctrlSocket, time.Second)
+	if err != nil {
+		warning("control master [%s] started but mux handshake failed: %v; continuing without multiplexing", param.ctrlSocket, err)
+		return nil, nil
+	}
+	if runAsMuxPassenger(mc, param); param.muxHandled {
+		return nil, nil
+	}
+
+	if client, err := connectViaControlPath(param); err == nil {
+		param.controlClient, param.tsshMaster, param.udpTransport = true, mc.tsshMaster, mc.udpTransport
+		debugControlMasterLogin(param, false, mc.masterPID)
+		return client, nil
+	} else {
+		warning("login to [%s] via control path failed: %v", param.args.Destination, err)
+	}
+
+	return nil, nil
 }

@@ -582,42 +582,70 @@ func getExpectTimeout(args *sshArgs, prefix string) int {
 	return int(count)
 }
 
-func execExpectInteractions(sshConn *sshConnection) {
-	expectCount := getExpectCount(sshConn.param.args, "")
+func prepareExpectInteractions(param *sshParam, sessIO *sessionIO) error {
+	expectCount := getExpectCount(param.args, "")
 	if expectCount <= 0 {
-		return
+		return nil
 	}
 
+	ctx, cancel := context.WithCancelCause(context.Background())
 	outReader, outWriter := io.Pipe()
 	errReader, errWriter := io.Pipe()
+	sessIO.addCleanup(func() {
+		cancel(context.Canceled)
+		_ = outReader.Close()
+		_ = outWriter.Close()
+		_ = errReader.Close()
+		_ = errWriter.Close()
+	})
 
-	var ctx context.Context
-	var cancel context.CancelFunc
-	expectTimeout := getExpectTimeout(sshConn.param.args, "")
-	if expectTimeout > 0 {
-		ctx, cancel = context.WithTimeout(context.Background(), time.Duration(expectTimeout)*time.Second)
-	} else {
-		ctx, cancel = context.WithCancel(context.Background())
+	serverIn, serverOut, serverErr, err := sessIO.replaceServerStreams(nil, outReader, errReader)
+	if err != nil {
+		return fmt.Errorf("replace expect streams failed: %v", err)
 	}
-	defer cancel()
 
 	expect := &sshExpect{
-		param: sshConn.param,
+		param: param,
 		ctx:   ctx,
 		out:   make(chan []byte, 10),
 		err:   make(chan []byte, 10),
 	}
-	go expect.wrapOutput(sshConn.serverOut, outWriter, expect.out)
-	go expect.wrapOutput(sshConn.serverErr, errWriter, expect.err)
+	go expect.wrapOutput(serverOut, outWriter, expect.out)
+	go expect.wrapOutput(serverErr, errWriter, expect.err)
 
-	expect.execInteractions(sshConn.serverIn, expectCount)
+	sessIO.addAfterOpen(func() {
+		var timer *time.Timer
+		expectTimeout := getExpectTimeout(param.args, "")
+		if expectTimeout > 0 {
+			timer = time.AfterFunc(time.Duration(expectTimeout)*time.Second, func() {
+				cancel(context.DeadlineExceeded)
+			})
+		}
 
-	if ctx.Err() == context.DeadlineExceeded {
-		warning("expect timeout after %d seconds", expectTimeout)
-		// The prompt may be obscured after timeout, trigger a screen refresh.
-		_ = sshConn.session.RedrawScreen(true)
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+			cancel(context.Canceled)
+		}()
+
+		expect.execInteractions(serverIn, expectCount)
+
+		if context.Cause(ctx) == context.DeadlineExceeded {
+			warning("expect timeout after %d seconds", expectTimeout)
+			// The prompt may be obscured after timeout, trigger a screen refresh.
+			sessIO.redrawScreen()
+		}
+	})
+
+	return nil
+}
+
+func execExpectInteractions(sshConn *sshConnection) {
+	if err := prepareExpectInteractions(sshConn.param, sshConn.io); err != nil {
+		warning("prepare expect interactions failed: %v", err)
+		return
 	}
 
-	sshConn.serverOut = outReader
-	sshConn.serverErr = errReader
+	sshConn.io.runAfterOpen()
 }

@@ -57,3 +57,5 @@ func dialAgent(addr string) (net.Conn, error) {
 	}
 	return net.DialTimeout("unix", addr, time.Second)
 }
+
+func setupAgentForwardingViaPassenger(*sshConnection) {}

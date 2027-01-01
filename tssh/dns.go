@@ -40,7 +40,6 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -126,17 +125,19 @@ func resolveDnsAddress(dns string) (string, string, error) {
 
 }
 
-func lookupDnsSrv(name string) (string, string, error) {
-	_, addrs, err := net.LookupSRV("ssh", "tcp", name)
+func lookupDnsSrv(args *sshArgs, name string) (string, int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), getConnectTimeout(args))
+	defer cancel()
+	_, addrs, err := net.DefaultResolver.LookupSRV(ctx, "ssh", "tcp", name)
 	if err != nil {
-		return "", "", err
+		return "", 0, err
 	}
 	if len(addrs) == 0 {
-		return "", "", errors.New("no srv record")
+		return "", 0, errors.New("no srv record")
 	}
 	host := strings.TrimRight(addrs[0].Target, ".")
 	port := addrs[0].Port
-	return host, strconv.Itoa(int(port)), nil
+	return host, int(port), nil
 }
 
 // SSHFP fingerprint type values (RFC 4255 / RFC 6594).
@@ -268,8 +269,8 @@ func verifyHostKeyDNS(host string, key ssh.PublicKey) (found bool, matched bool,
 		name = name[:idx]
 	}
 	name = strings.Trim(name, "[]")
-	if name == "" || net.ParseIP(name) != nil {
-		// SSHFP records are keyed by hostname; skip bare IP addresses.
+	if name == "" || isLiteralIP(name) {
+		// SSHFP records are keyed by hostname; skip IP literals.
 		return false, false, nil, nil
 	}
 

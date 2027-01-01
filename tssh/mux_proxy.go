@@ -1,3 +1,5 @@
+//go:build !windows
+
 /*
 MIT License
 
@@ -26,11 +28,13 @@ package tssh
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -38,12 +42,6 @@ import (
 
 	"golang.org/x/crypto/ssh"
 )
-
-// This file implements the master side of the OpenSSH multiplexing "proxy mode":
-// after the mux handshake the client speaks the plain ssh connection protocol
-// (channels, global requests) over the control socket, without any encryption.
-// Each incoming ssh channel is mapped onto the master's SshClient (e.g. the UDP
-// client of tsshd), so multiple tssh processes share one transport.
 
 const (
 	kMuxDefaultDialTimeout = 10 * time.Second
@@ -53,57 +51,65 @@ const (
 
 var errMuxConnClosed = errors.New("mux connection closed")
 
-// muxServerHello performs the master side of the mux HELLO exchange.
-func muxServerHello(rw io.ReadWriter) error {
-	msgType, body, err := muxReadMessage(rw)
+// muxServerHello performs the server side of the mux hello exchange
+// and advertises the tssh metadata of the control master.
+func muxServerHello(conn net.Conn, serverInfo *muxTsshInfo) (*muxTsshInfo, error) {
+	if err := conn.SetDeadline(time.Now().Add(kMuxHandshakeTimeout)); err != nil {
+		return nil, fmt.Errorf("set handshake deadline failed: %v", err)
+	}
+
+	msgType, body, err := muxReadMessage(conn)
 	if err != nil {
-		return fmt.Errorf("read mux hello failed: %w", err)
+		return nil, fmt.Errorf("read mux hello failed: %w", err)
 	}
 	if msgType != kMuxMsgHello {
-		return fmt.Errorf("expected mux hello, got 0x%08x", msgType)
+		return nil, fmt.Errorf("expected mux hello, got 0x%08x", msgType)
 	}
 	version, ok := muxReadUint32(&body)
 	if !ok {
-		return errors.New("mux hello missing protocol version")
+		return nil, errors.New("mux hello missing protocol version")
 	}
 	if version != kMuxProtocolVersion {
-		return fmt.Errorf("unsupported mux protocol version %d", version)
+		return nil, fmt.Errorf("unsupported mux protocol version %d", version)
 	}
-	// extension name/value pairs are ignored
-	if err := muxWriteMessage(rw, kMuxMsgHello, kMuxProtocolVersion); err != nil {
-		return fmt.Errorf("write mux hello failed: %w", err)
-	}
-	return nil
-}
 
-// muxAcceptProxyHandshake performs the HELLO exchange and expects a MUX_C_PROXY request,
-// which it confirms with MUX_S_PROXY. Afterwards the connection carries ssh packets.
-func muxAcceptProxyHandshake(rw io.ReadWriter) error {
-	if err := muxServerHello(rw); err != nil {
-		return err
+	var clientInfo *muxTsshInfo
+	for len(body) > 0 {
+		name, ok := muxReadString(&body)
+		if !ok {
+			return nil, errors.New("invalid mux hello extension name")
+		}
+		value, ok := muxReadString(&body)
+		if !ok {
+			return nil, errors.New("invalid mux hello extension value")
+		}
+
+		if name == kMuxHelloExtTssh {
+			if clientInfo != nil {
+				return nil, errors.New("duplicate tssh hello extension")
+			}
+			var info muxTsshInfo
+			if err := json.Unmarshal([]byte(value), &info); err != nil {
+				return nil, fmt.Errorf("unmarshal client tssh info failed: %w", err)
+			}
+			clientInfo = &info
+		}
 	}
-	msgType, body, err := muxReadMessage(rw)
+
+	// Advertise this control master's tssh metadata in the hello response.
+	infoJson, err := json.Marshal(serverInfo)
 	if err != nil {
-		return fmt.Errorf("read mux request failed: %w", err)
+		return nil, fmt.Errorf("marshal tssh info [%#v] failed: %v", serverInfo, err)
 	}
-	if msgType != kMuxCProxy {
-		return fmt.Errorf("expected mux proxy request, got 0x%08x", msgType)
+	if err := muxWriteMessage(conn, kMuxMsgHello, kMuxProtocolVersion, kMuxHelloExtTssh, string(infoJson)); err != nil {
+		return nil, fmt.Errorf("write mux hello failed: %w", err)
 	}
-	rid, ok := muxReadUint32(&body)
-	if !ok {
-		return errors.New("mux proxy request missing request id")
-	}
-	if err := muxWriteMessage(rw, kMuxSProxy, rid); err != nil {
-		return fmt.Errorf("write mux proxy response failed: %w", err)
-	}
-	return nil
-}
 
-// isUdpMuxMaster probes whether the control master behind client is a tssh UDP master.
-// An OpenSSH master forwards the unknown global request to sshd, which rejects it.
-func isUdpMuxMaster(client SshClient) bool {
-	ok, _, err := client.SendRequest(kMuxUdpModeRequest, true, nil)
-	return err == nil && ok
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return nil, fmt.Errorf("clear handshake deadline failed: %v", err)
+	}
+
+	return clientInfo, nil
 }
 
 // muxWindow tracks how many bytes the peer allows us to send on a channel.
@@ -146,7 +152,7 @@ func (w *muxWindow) reserve(want uint32) (uint32, error) {
 	return got, nil
 }
 
-func (w *muxWindow) close() {
+func (w *muxWindow) Close() {
 	w.mu.Lock()
 	w.closed = true
 	w.cond.Broadcast()
@@ -223,6 +229,7 @@ type muxRemoteForward struct {
 type muxProxyConn struct {
 	rw          io.ReadWriteCloser
 	client      SshClient
+	master      *muxMaster
 	writer      *muxPacketWriter
 	dialTimeout time.Duration
 
@@ -276,10 +283,11 @@ type muxChannel struct {
 	closeOnce sync.Once
 }
 
-func newMuxProxyConn(rw io.ReadWriteCloser, client SshClient, onClose func()) *muxProxyConn {
+func newMuxProxyConn(rw io.ReadWriteCloser, client SshClient, master *muxMaster, onClose func()) *muxProxyConn {
 	return &muxProxyConn{
 		rw:          rw,
 		client:      client,
+		master:      master,
 		writer:      &muxPacketWriter{w: rw},
 		dialTimeout: kMuxDefaultDialTimeout,
 		chans:       make(map[uint32]*muxChannel),
@@ -291,24 +299,24 @@ func newMuxProxyConn(rw io.ReadWriteCloser, client SshClient, onClose func()) *m
 
 // serve runs the packet read loop until the connection fails or a protocol error occurs.
 func (c *muxProxyConn) serve() {
-	defer c.close()
+	defer c.Close()
 	for {
 		pkt, err := muxReadSshPacket(c.rw)
 		if err != nil {
 			if !c.closed.Load() && !errors.Is(err, io.EOF) {
-				debug("control master: read from mux client failed: %v", err)
+				debug("control master: read from proxy client failed: %v", err)
 			}
 			return
 		}
 		if err := c.handlePacket(pkt); err != nil {
-			warning("control master: mux client protocol error: %v", err)
+			warning("control master: proxy client protocol error: %v", err)
 			return
 		}
 	}
 }
 
-// close tears down every channel and remote forward of this connection.
-func (c *muxProxyConn) close() {
+// Close tears down every channel and remote forward of this connection.
+func (c *muxProxyConn) Close() {
 	if !c.closed.CompareAndSwap(false, true) {
 		return
 	}
@@ -472,8 +480,6 @@ func (c *muxProxyConn) replyGlobalRequest(msg *sshGlobalRequestMsg, ok bool) err
 
 func (c *muxProxyConn) handleGlobalRequest(msg *sshGlobalRequestMsg) error {
 	switch msg.Type {
-	case "keepalive@openssh.com", kMuxUdpModeRequest:
-		return c.replyGlobalRequest(msg, true)
 	case "tcpip-forward":
 		var payload sshTcpipForwardPayload
 		if err := ssh.Unmarshal(msg.Data, &payload); err != nil {
@@ -581,7 +587,7 @@ func addrPort(addr net.Addr) uint32 {
 		return uint32(tcpAddr.Port)
 	}
 	if host, portStr, err := net.SplitHostPort(addr.String()); err == nil {
-		if port, err := strconv.Atoi(portStr); err == nil && port > 0 && net.ParseIP(host) != nil {
+		if port, err := strconv.Atoi(portStr); err == nil && port > 0 && isLiteralIP(host) {
 			return uint32(port)
 		}
 	}
@@ -620,12 +626,16 @@ func (c *muxProxyConn) acceptLoop(f *muxRemoteForward) {
 // originAddress extracts a valid ip and non-zero port for a forwarded-tcpip payload.
 func originAddress(addr net.Addr) (string, uint32) {
 	if addr != nil {
-		if tcpAddr, ok := addr.(*net.TCPAddr); ok && tcpAddr.IP != nil && tcpAddr.Port > 0 {
-			return tcpAddr.IP.String(), uint32(tcpAddr.Port)
+		if tcpAddr, ok := addr.(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+			if ip, ok := netip.AddrFromSlice(tcpAddr.IP); ok {
+				return ip.Unmap().String(), uint32(tcpAddr.Port)
+			}
 		}
 		if host, portStr, err := net.SplitHostPort(addr.String()); err == nil {
-			if port, err := strconv.Atoi(portStr); err == nil && port > 0 && net.ParseIP(host) != nil {
-				return host, uint32(port)
+			if port, err := strconv.Atoi(portStr); err == nil && port > 0 {
+				if ip, err := netip.ParseAddr(host); err == nil {
+					return ip.WithZone("").Unmap().String(), uint32(port)
+				}
 			}
 		}
 	}
@@ -669,7 +679,7 @@ func (c *muxProxyConn) openForwardedChannel(f *muxRemoteForward, conn net.Conn) 
 	}
 	if _, ok := reply.(*sshChannelOpenConfirmMsg); !ok {
 		if failure, isFailure := reply.(*sshChannelOpenFailureMsg); isFailure {
-			debug("control master: forwarded channel rejected by mux client: %s", failure.Message)
+			debug("control master: forwarded channel rejected by proxy client: %s", failure.Message)
 		}
 		c.removeChannel(ch.localID)
 		_ = conn.Close()
@@ -932,14 +942,40 @@ func (ch *muxChannel) handleRequest(msg *sshChannelRequestMsg) error {
 		}
 		err := ch.session.WindowChange(int(payload.Rows), int(payload.Columns))
 		return ch.reply(msg, err == nil)
-	case "x11-req", "auth-agent-req@openssh.com":
-		// the master can't route the resulting server-opened channels back to this client
-		debug("control master: request [%s] is not supported via control socket", msg.Request)
-		return ch.reply(msg, false)
+	case "auth-agent-req@openssh.com":
+		return ch.reply(msg, ch.handleAgentForwardRequest())
+	case "x11-req":
+		return ch.reply(msg, ch.handleX11ForwardRequest())
 	default:
 		ok, err := ch.session.SendRequest(msg.Request, msg.WantReply, msg.RequestSpecificData)
 		return ch.reply(msg, err == nil && ok)
 	}
+}
+
+func (ch *muxChannel) handleAgentForwardRequest() bool {
+	ok, err := ch.conn.master.requestAgentForward(ch.session)
+	if err != nil {
+		debug("control master: proxy request agent forwarding failed: %v", err)
+		return false
+	}
+	if !ok {
+		debug("control master: proxy request agent forwarding is unavailable")
+	}
+	return ok
+}
+
+func (ch *muxChannel) handleX11ForwardRequest() bool {
+	m := ch.conn.master
+	if !isX11ForwardEnabled(m.param.args) {
+		warning("control master: X11 forwarding is not enabled; proxy client X11 forwarding request is ignored")
+		return false
+	}
+
+	if err := requestX11Forward(m.param, m.client, ch.session); err != nil {
+		debug("control master: proxy request x11 forwarding failed: %v", err)
+		return false
+	}
+	return true
 }
 
 // startSession starts the remote shell, command or subsystem exactly once and wires the pumps.
@@ -1112,7 +1148,7 @@ func (ch *muxChannel) teardown() {
 		ch.closed.Store(true)
 		ch.inQueue.abort()
 		if ch.remoteWin != nil {
-			ch.remoteWin.close()
+			ch.remoteWin.Close()
 		}
 		if ch.session != nil {
 			ch.closeStdin()

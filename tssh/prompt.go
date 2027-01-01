@@ -613,7 +613,7 @@ func chooseAlias(args *sshArgs, keywords string) (string, bool, error) {
 		termMgr: termMgr,
 	}
 
-	if enableDebugLogging && tmuxDebugPaneWriter == nil {
+	if enableDebugLogging && tmuxDebugPaneWriter.Load() == nil {
 		enableDebugLogging = false
 		defer func() { enableDebugLogging = true }()
 	}

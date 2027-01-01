@@ -53,7 +53,7 @@ func TestSshArgs(t *testing.T) {
 	assertArgsEqual("-A", sshArgs{ForwardAgent: true})
 	assertArgsEqual("-a", sshArgs{NoForwardAgent: true})
 	assertArgsEqual("-T", sshArgs{DisableTTY: true})
-	assertArgsEqual("-t", sshArgs{ForceTTY: true})
+	assertArgsEqual("-t", sshArgs{RequestTTY: true})
 	assertArgsEqual("-4", sshArgs{IPv4Only: true})
 	assertArgsEqual("-6", sshArgs{IPv6Only: true})
 	assertArgsEqual("-g", sshArgs{Gateway: true})
@@ -62,6 +62,13 @@ func TestSshArgs(t *testing.T) {
 	assertArgsEqual("-N", sshArgs{NoCommand: true})
 	assertArgsEqual("-n", sshArgs{NoStdin: true})
 	assertArgsEqual("-gfN -T", sshArgs{Gateway: true, Background: true, NoCommand: true, DisableTTY: true})
+
+	assertArgsEqual("-e~", sshArgs{EscapeChar: "~"})
+	assertArgsEqual("-e ~", sshArgs{EscapeChar: "~"})
+	assertArgsEqual("-e^b", sshArgs{EscapeChar: "^b"})
+	assertArgsEqual("-e ^b", sshArgs{EscapeChar: "^b"})
+	assertArgsEqual("-enone", sshArgs{EscapeChar: "none"})
+	assertArgsEqual("-e none", sshArgs{EscapeChar: "none"})
 
 	assertArgsEqual("-X", sshArgs{X11Forward: true})
 	assertArgsEqual("-x", sshArgs{NoX11Forward: true})
@@ -128,7 +135,7 @@ func TestSshArgs(t *testing.T) {
 	assertArgsEqual("dest cmd arg1 arg2", sshArgs{Destination: "dest", Command: "cmd", Argument: []string{"arg1", "arg2"}})
 
 	assertArgsEqual("-tp222 -oRemoteCommand=none -i~/.ssh/id_rsa -o ServerAliveCountMax=2 dest cmd arg1 arg2",
-		sshArgs{ForceTTY: true, Port: 222, Identity: multiStr{values: []string{"~/.ssh/id_rsa"}},
+		sshArgs{RequestTTY: true, Port: 222, Identity: multiStr{values: []string{"~/.ssh/id_rsa"}},
 			Option:      sshOption{map[string][]string{"remotecommand": {"none"}, "serveralivecountmax": {"2"}}},
 			Destination: "dest", Command: "cmd", Argument: []string{"arg1", "arg2"}})
 
@@ -154,24 +161,22 @@ func TestSshArgs(t *testing.T) {
 
 func TestForwardArgs(t *testing.T) {
 	assert := assert.New(t)
-	assertDynamicForwardNil := func(argument string, address *string, port int) {
+	assertDynamicForward := func(argument string, address string, port int) {
 		t.Helper()
 		var args sshArgs
 		p, err := arg.NewParser(arg.Config{}, &args)
 		assert.Nil(err)
 		err = p.Parse([]string{"-D", argument})
 		assert.Nil(err)
-		assert.Equal(sshArgs{DynamicForward: bindArgs{[]*bindCfg{{argument, address, port}}}}, args)
-	}
-	assertDynamicForward := func(argument string, address string, port int) {
-		t.Helper()
-		assertDynamicForwardNil(argument, &address, port)
+		assert.Equal(sshArgs{DynamicForward: dynFwdArg{[]*forwardSpec{
+			{typ: kForwardDynamic, bindAddr: address, bindPort: port},
+		}}}, args)
 	}
 
-	assertDynamicForwardNil("8000", nil, 8000)
+	assertDynamicForward("8000", "", 8000)
 	assertDynamicForward("127.0.0.1:8002", "127.0.0.1", 8002)
 	assertDynamicForward("[fe80::6358:bbae:26f8:7859]:8003", "fe80::6358:bbae:26f8:7859", 8003)
-	assertDynamicForward(":8004", "", 8004)
+	assertDynamicForward(":8004", "*", 8004)
 	assertDynamicForward("*:8005", "*", 8005)
 	assertDynamicForward("::1/8006", "::1", 8006)
 
@@ -184,24 +189,22 @@ func TestForwardArgs(t *testing.T) {
 		assert.Nil(err)
 		assert.Equal(expectedArg, args)
 	}
-	assertLRForwardNil := func(argument string, bindAddr *string, bindPort int, destHost string, destPort int) {
+	assertLRForward := func(argument string, bindAddr string, bindPort int, destAddr string, destPort int) {
 		t.Helper()
-		assertLRFwd("-L", argument, sshArgs{LocalForward: forwardArgs{[]*forwardCfg{
-			{false, argument, bindAddr, bindPort, destHost, destPort}}}})
-		assertLRFwd("-R", argument, sshArgs{RemoteForward: forwardArgs{[]*forwardCfg{
-			{false, argument, bindAddr, bindPort, destHost, destPort}}}})
-	}
-	assertLRForward := func(argument string, bindAddr string, bindPort int, destHost string, destPort int) {
-		t.Helper()
-		assertLRForwardNil(argument, &bindAddr, bindPort, destHost, destPort)
+		assertLRFwd("-L", argument, sshArgs{LocalForward: lclFwdArg{[]*forwardSpec{
+			{typ: kForwardLocal, bindAddr: bindAddr, bindPort: bindPort, destAddr: destAddr, destPort: destPort},
+		}}})
+		assertLRFwd("-R", argument, sshArgs{RemoteForward: rmtFwdArg{[]*forwardSpec{
+			{typ: kForwardRemote, bindAddr: bindAddr, bindPort: bindPort, destAddr: destAddr, destPort: destPort},
+		}}})
 	}
 	assertLRForward("127.0.0.1:8001:[::1]:9001", "127.0.0.1", 8001, "::1", 9001)
 	assertLRForward("::1/8002/localhost/9002", "::1", 8002, "localhost", 9002)
-	assertLRForwardNil("8003:0.0.0.0:9003", nil, 8003, "0.0.0.0", 9003)
+	assertLRForward("8003:0.0.0.0:9003", "", 8003, "0.0.0.0", 9003)
 	assertLRForward("::/8004/::1/9004", "::", 8004, "::1", 9004)
-	assertLRForward(":8001:[fe80::6358:bbae:26f8:7859]:9001", "", 8001, "fe80::6358:bbae:26f8:7859", 9001)
-	assertLRForward("/8002/127.0.0.1/9002", "", 8002, "127.0.0.1", 9002)
-	assertLRForwardNil("8003/::1/9003", nil, 8003, "::1", 9003)
+	assertLRForward(":8001:[fe80::6358:bbae:26f8:7859]:9001", "*", 8001, "fe80::6358:bbae:26f8:7859", 9001)
+	assertLRForward("/8002/127.0.0.1/9002", "*", 8002, "127.0.0.1", 9002)
+	assertLRForward("8003/::1/9003", "", 8003, "::1", 9003)
 	assertLRForward("*:8004:[fe80::6358:bbae:26f8:7859]:9004", "*", 8004, "fe80::6358:bbae:26f8:7859", 9004)
 }
 

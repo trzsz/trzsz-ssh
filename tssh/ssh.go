@@ -183,6 +183,9 @@ type SshArgs struct {
 	// ConfigFile specifies the per-user configuration file
 	ConfigFile string
 
+	// ExConfigFile specifies the extended configuration file
+	ExConfigFile string
+
 	// ProxyJump specifies the jump hosts separated by comma characters
 	ProxyJump string
 
@@ -215,7 +218,7 @@ func SshLogin(args *SshArgs) (SshClient, error) {
 		}
 		options[name] = values
 	}
-	if err := initUserConfig(args.ConfigFile); err != nil {
+	if err := initUserConfig(args.ConfigFile, args.ExConfigFile); err != nil {
 		return nil, err
 	}
 	sshConn, err := sshConnect(&sshArgs{
@@ -246,19 +249,16 @@ type sshConnection struct {
 	client    SshClient
 	session   SshSession
 	exitChan  chan int
-	serverIn  io.WriteCloser
-	serverOut io.Reader
-	serverErr io.Reader
+	io        *sessionIO
 	param     *sshParam
-	cmd       string
-	tty       bool
 	closed    atomic.Bool
 	closeMu   sync.Mutex
 	exited    atomic.Bool
 	waitWarn  sync.WaitGroup
 	startEOF  bool
 	exitCode  atomic.Pointer[int]
-	terminal  *terminalController
+	fwdMgr    *forwardManager
+	fgRawCtrl *foregroundRawController
 }
 
 func (c *sshConnection) Close() {
@@ -267,11 +267,14 @@ func (c *sshConnection) Close() {
 	if !c.closed.CompareAndSwap(false, true) {
 		return
 	}
-	if c.serverIn != nil {
-		_ = c.serverIn.Close()
+	if c.io != nil {
+		c.io.Close()
 	}
 	if c.session != nil {
 		_ = c.session.Close()
+	}
+	if c.fwdMgr != nil {
+		c.fwdMgr.CloseAll()
 	}
 	if c.client != nil {
 		_ = c.client.Close()
@@ -282,6 +285,14 @@ func (c *sshConnection) waitUntilExit() int {
 	done := make(chan int, 1)
 	go func() {
 		defer close(done)
+
+		if c.param.args.Subsystem {
+			// TODO: Remove this workaround once golang/go#35025 is fixed.
+			// RequestSubsystem does not mark the session as started, so Session.Wait
+			// cannot be used. Return a placeholder exit code of 0 for now.
+			done <- 0
+			return
+		}
 
 		if err := c.session.Wait(); err != nil && enableWarningLogging && !c.exited.Load() && !c.startEOF {
 			var msg string
@@ -297,7 +308,7 @@ func (c *sshConnection) waitUntilExit() int {
 			}
 
 			if msg != "" {
-				if isTerminal && c.tty {
+				if isTerminal && c.param.requestTTY {
 					_, _ = os.Stderr.Write([]byte("\n\r")) // make the top message still visible after exiting
 				}
 				warning("%s", msg)
@@ -343,7 +354,7 @@ func (c *sshConnection) forceExit(code int, cause string) {
 
 	if enableWarningLogging {
 		c.waitWarn.Add(1)
-		if isTerminal && c.tty {
+		if isTerminal && c.param.requestTTY {
 			if isRunningTmuxIntegration() {
 				detachTmuxIntegration()
 			}
@@ -383,7 +394,9 @@ func (c *sshConnection) forceExit(code int, cause string) {
 			}
 
 			debug("force exit due to normal exit timeout")
-			_, _ = doWithTimeout(func() (int, error) { cleanupOnClose(); return 0, nil }, 50*time.Millisecond)
+			if c.fwdMgr != nil {
+				_, _ = doWithTimeout(func() (int, error) { c.fwdMgr.CloseAll(); return 0, nil }, 50*time.Millisecond)
+			}
 			_, _ = doWithTimeout(func() (int, error) { cleanupOnExit(); return 0, nil }, 300*time.Millisecond)
 			if enableDebugLogging {
 				cleanupDebugResources()

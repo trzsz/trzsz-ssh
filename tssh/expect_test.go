@@ -139,8 +139,8 @@ func TestExpectRegexTokenEscaping(t *testing.T) {
 	require := require.New(t)
 
 	param := &sshParam{
-		args: &sshArgs{Destination: "192.0.2.10"},
-		host: "192.0.2.10",
+		args:       &sshArgs{Destination: "192.0.2.10"},
+		serverHost: "192.0.2.10",
 	}
 
 	expanded, err := expandTokensForRegex(`(\d{3}):.*%n`, param, "%hprnLlj")
@@ -162,8 +162,8 @@ func TestExpectSendTextDoesNotEscapeTokens(t *testing.T) {
 
 	e := &sshExpect{
 		param: &sshParam{
-			args: &sshArgs{Destination: "192.0.2.10"},
-			host: "192.0.2.10",
+			args:       &sshArgs{Destination: "192.0.2.10"},
+			serverHost: "192.0.2.10",
 		},
 	}
 	sender := newTextSender(e, "dummy")
@@ -298,10 +298,8 @@ func (w expectTestWriter) Write(p []byte) (int, error) {
 
 func TestExpectInteractionsRegexCapture(t *testing.T) {
 	require := require.New(t)
-
-	originalUserConfig, originalEnableWarning := userConfig, enableWarningLogging
-	defer func() { userConfig, enableWarningLogging = originalUserConfig, originalEnableWarning }()
-	userConfig, enableWarningLogging = &tsshConfig{}, false
+	defer disableWarningForTest()()
+	defer setUserConfigForTest(&tsshConfig{})()
 
 	args := &sshArgs{
 		Destination: "192.0.2.10",

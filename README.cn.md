@@ -623,7 +623,7 @@ trzsz-ssh ( tssh ) 与 [tsshd](https://github.com/trzsz/tsshd) 一起，适用�
       #!! encQuestionAnswer1 756b17766f45bdc44c37f811db9990b0880318d5f00f6531b15e068ef1fde2666550
   ```
 
-- 如果启用了 `ControlMaster` 多路复用，或者是在旧版本 `Warp` 终端，需要使用前面 `自动交互` 的方式实现记住密码的效果。配置方式请参考前面 `自动交互`，加上 `Ctrl` 前缀即可，如：
+- 当在非 UDP 模式下通过 `ControlMasterBackend openssh` 创建新的 OpenSSH master 时，需要使用前面介绍的 `自动交互` 配置，并在相关选项前加上 `Ctrl` 前缀，以自动处理 master 登录时的密码提示，例如：
 
   ```
   Host ctrl
@@ -758,7 +758,7 @@ trzsz-ssh ( tssh ) 与 [tsshd](https://github.com/trzsz/tsshd) 一起，适用�
       #!! OtpCommand2 python C:\your_python_code.py %q
   ```
 
-- 如果启用了 `ControlMaster` 多路复用，或者是在旧版本 `Warp` 终端，请参考前面 `自动交互` 加 `Ctrl` 前缀来实现。
+- 当在非 UDP 模式下通过 `ControlMasterBackend openssh` 创建新的 OpenSSH master 时，需要使用前面介绍的 `自动交互` 配置，并在相关选项前加上 `Ctrl` 前缀，以自动处理 master 登录时的 OTP 提示，例如：
 
   ```
   Host ctrl_totp
@@ -952,7 +952,7 @@ trzsz-ssh ( tssh ) 与 [tsshd](https://github.com/trzsz/tsshd) 一起，适用�
   - 暂停当前 SSH 进程 ( ^Z : 相当于 `Ctrl + Z`，不是作用于远程服务器上的进程，而是作用于 `tssh` 自身 )。
   - 退出当前 SSH 会话 ( . : 相当于 Exit / Kill，当因为网络等原因导致 `tssh` 卡死时，可通过此功能退出 )。
 
-- 上面 `(` 与 ``:` 之间的字符是快捷键，兼容 OpenSSH escape sequences，例如回车后 `~.` 可以快速退出当前 SSH 会话。
+- 上面 `(` 与 `:` 之间的字符是快捷键，兼容 OpenSSH escape sequences，例如回车后 `~.` 可以快速退出当前 SSH 会话。
 
 - 可通过 `EscapeChar` 选项配置进入 SSH 控制台的转义字符（ 默认是 `~` ），只支持一个字符，或者 ^ 带一个字母，并且不能与其他快捷键冲突。
 
@@ -1104,7 +1104,7 @@ Host xxx
     #!! UdpCompression zstd
 ```
 
-- `UdpMode`: `no` (默认为`no`: tssh 工作在 TCP 模式), `yes` (默认协议: `QUIC`), `QUIC` ([QUIC](https://github.com/quic-go/quic-go) 协议：速度更快), `KCP` ([KCP](https://github.com/xtaci/kcp-go) 协议：延迟更低).
+- `UdpMode`: `no` (默认为`no`: tssh 工作在非 UDP 模式), `yes` (默认协议: `QUIC`), `QUIC` ([QUIC](https://github.com/quic-go/quic-go) 协议：速度更快), `KCP` ([KCP](https://github.com/xtaci/kcp-go) 协议：延迟更低).
 
 - `TsshdPort`: 指定 tsshd 监听的端口范围，默认值为 [61001, 61999]。支持指定离散的端口列表(如`6022,7022`)，也支持指定离散的端口范围(如`8010-8020,9020-9030,10080`)，tsshd 会随机监听其中一个空闲的端口。也可在命令行中使用 `--tsshd-port` 指定端口。
 
@@ -1131,22 +1131,6 @@ Host xxx
 - `UdpSessionName`: 自定义会话名称。仅在 `UdpSessionAttach` 配置为 `yes` 或通过 `--attach` 参数登录时生效。若服务器端已存在该名称的会话，将直接附加；若不存在，则以此名称创建新会话，供后续登录时自动附加。
 
 - `UdpCompression`：设置为 `zstd` 时，启用 UDP 会话输出的 Zstandard 压缩。服务端支持时默认使用 `zstd`。设置为 `none` 可禁用压缩。
-
-### UDP 多路复用
-
-- 在 UDP 模式下，`tssh` 本身充当 `ControlMaster`（不涉及 OpenSSH），因此后续登录会复用已建立的 UDP 连接，无需重新进行 SSH 登录或启动新的 `tsshd` 进程：
-
-  ```sh
-  tssh --udp -M -S ~/.ssh/ctl-%C xxx        # 主连接：正常登录并监听控制套接字
-  tssh -S ~/.ssh/ctl-%C xxx                 # 后续会话、命令、-L / -R / -D 端口转发均可复用此 UDP 连接
-  tssh -O check -S ~/.ssh/ctl-%C xxx        # 支持对 tssh 和 OpenSSH 主连接执行 check、exit、stop
-  ```
-
-  或者在 `~/.ssh/config` 中将 `ControlMaster auto`、`ControlPath` 与 `UdpMode` 配合配置：第一次执行 `tssh xxx` 会自动成为主连接，后续连接将自动进行多路复用。
-
-- 当多路复用客户端仍处于连接状态而主连接的 shell 退出时，主连接将继续运行，直到所有客户端退出（按 `Ctrl+C` 可强制退出）。`tssh --udp -M -N xxx` 可保持主连接在没有 shell 的情况下运行。目前 UDP 模式下尚不支持 `ControlPersist`。
-
-- 目前仅支持 `tssh` 连接到 UDP 主连接（多路复用代理模式）。暂不支持诸如 `ssh -S`、`scp` 和 `rsync` 等 OpenSSH 客户端（多路复用乘客模式）。通过控制套接字暂不支持 X11 转发、Agent 转发、UDP 端口转发以及端口为 `0` 的 `-R` 转发。
 
 ### UDP 端口转发
 
@@ -1181,6 +1165,39 @@ Host xxx
   ```
 
 - `ForwardUdpTimeout`: 设置 UDP 转发会话的空闲超时时间。在指定时间内无数据收发时将自动清理对应的转发会话以释放资源。默认 5 分钟。
+
+### 连接多路复用
+
+使用 `-M` 可以主动创建 master，也可以在 `~/.ssh/config` 中配置 `ControlMaster auto` 和 `ControlPath`，让 `tssh` 在首次登录时自动创建 master，后续登录自动复用。创建新的 master 时所使用的传输模式决定该 master 是 UDP master 还是非 UDP master。UDP master 由 `tssh` 提供；对于新创建的非 UDP master，则由 `ControlMasterBackend` 决定使用 `tssh` 还是 OpenSSH 作为 master。
+
+配置 `ControlPersist` 后，初始客户端退出时，master 仍可在后台继续运行，供后续连接复用。
+
+#### UDP 多路复用
+
+显式创建 UDP master：
+
+```sh
+tssh --udp -M -S ~/.ssh/ctl-%C xxx        # 创建 UDP master
+tssh -S ~/.ssh/ctl-%C xxx                 # 后续会话、命令及 -L / -R / -D 端口转发均复用该连接
+ssh -S ~/.ssh/ctl-%C xxx                  # OpenSSH 客户端（ssh、scp、rsync 等）也可以使用 tssh 的 master
+tssh -O check -S ~/.ssh/ctl-%C xxx        # 支持的命令：check | exit | stop | forward | cancel
+```
+
+- **使用 UDP 模式的 tssh 作为 master（推荐）**：当 `tssh` 客户端首次以 UDP 模式登录并创建 master 时（可以通过 `-M` 显式创建，也可以通过 `ControlMaster auto` 和 `ControlPath` 自动创建），客户端会建立 SSH 连接，并在目标主机上启动一个 `tsshd` 进程。之后，所有使用相同 `ControlPath` 的 `tssh` 和 OpenSSH 客户端都会由该 `tssh` master 处理，并共享同一个 `tsshd` 进程和 UDP 连接。后续会话无需重新进行 SSH 登录，也无需再次启动 `tsshd`。默认使用 Passenger 模式：客户端将每个会话所需的文件描述符交给 master，由 master 负责处理会话。因此，OpenSSH 客户端也可以使用 tssh UDP 模式提供的功能。
+
+- **ControlPath 已被 OpenSSH master 占用**：UDP 模式的 `tssh` 客户端可以复用已有 OpenSSH master 的 SSH 连接，在目标主机上启动一个 `tsshd` 进程。但 OpenSSH master 不会管理或共享该 `tsshd` 进程及其 UDP 连接。每个 UDP 模式的 `tssh` 会话都会单独启动一个 `tsshd` 进程，并使用自己的 UDP 连接。
+
+- **ControlPath 已被以非 UDP 模式创建的 tssh master 占用**：UDP 模式的 `tssh` 客户端可以复用已有非 UDP 模式 `tssh` master 的 SSH 连接，在目标主机上启动一个 `tsshd` 进程。但已有的 master 不会因此变成 UDP master，也不会管理或共享该 `tsshd` 进程及其 UDP 连接。每个 UDP 模式的 `tssh` 会话都会单独启动一个 `tsshd` 进程，并使用自己的 UDP 连接。
+
+- **通过跳板机使用非 UDP master**：当 UDP 模式的 `tssh` 会话通过跳板机连接，并复用 OpenSSH master 或以非 UDP 模式创建的 `tssh` master 时，`tssh` 会在跳板机上额外启动一个 `tsshd` 进程，用于向目标主机转发 UDP 流量。如果会话复用的是 UDP 模式的 `tssh` master，则不需要在跳板机上启动这个额外的 `tsshd` 进程。
+
+#### TCP 多路复用
+
+- **使用 tssh 作为 master（推荐）**：当需要为 TCP 连接创建新的 master，且 `ControlPath` 尚未被占用时，除非设置了 `ControlMasterBackend openssh`，否则默认由 `tssh` 提供 master。之后，所有使用相同 `ControlPath` 的 `tssh` 和 OpenSSH 客户端都可以复用该连接。`tssh` master 负责创建会话，并在 master 进程中处理其支持的 tssh 扩展功能。因此，`tssh` 和 OpenSSH 客户端都可以共享 `tssh` master 的连接，并使用 master 提供的扩展功能。
+
+- **连接已有的 OpenSSH master**：如果 `ControlPath` 已被 OpenSSH master 占用，`tssh` 会复用已有的 SSH 连接，无需重新进行 SSH 登录。对于未启用 tssh 扩展功能的会话，`tssh` 使用 Passenger 模式，将会话交给 OpenSSH master 处理。对于启用了 tssh 扩展功能的会话，例如 trzsz 文件传输，则使用 Proxy 模式：OpenSSH master 只提供 SSH 传输通道，后续会话由 `tssh` 客户端自己建立和处理，以支持这些扩展功能。
+
+- **使用 OpenSSH 作为 master**：如果希望由 OpenSSH 而不是 `tssh` 提供新的 master，可以在非 UDP 模式下设置 `ControlMasterBackend openssh`。当 `ControlPath` 尚未被占用且需要创建新的 master 时，`tssh` 会启动一个独立的 OpenSSH 进程作为 master。创建后的使用方式与连接已有的 OpenSSH master 相同。需要注意，`ControlMasterBackend` 只影响新创建的 master，不会替换已经存在的 master。
 
 ### 故障排除
 

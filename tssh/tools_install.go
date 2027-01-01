@@ -461,7 +461,7 @@ func (h *binaryHelper) uploadBinary(client SshClient, path string) error {
 			errMsg = append(errMsg, msg)
 		}
 		if len(errMsg) > 0 {
-			return fmt.Errorf("%s", strings.Join(errMsg, ", "))
+			return errors.New(strings.Join(errMsg, ", "))
 		}
 		return err
 	}

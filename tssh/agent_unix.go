@@ -28,6 +28,7 @@ package tssh
 
 import (
 	"net"
+	"os"
 	"time"
 )
 
@@ -37,4 +38,81 @@ func getDefaultAgentAddr() (string, error) {
 
 func dialAgent(addr string) (net.Conn, error) {
 	return net.DialTimeout("unix", addr, time.Second)
+}
+
+// setupAgentForwardingViaPassenger initializes the shared agent forwarding
+// endpoint on an OpenSSH control master before opening a proxy session.
+// The endpoint is shared by subsequent sessions on the same SSH connection,
+// so the temporary passenger can exit after agent forwarding is enabled.
+func setupAgentForwardingViaPassenger(sshConn *sshConnection) {
+	param := sshConn.param
+	if !isAgentForwardEnabled(param.args) {
+		return
+	}
+
+	mc, err := dialMuxMaster(param.ctrlSocket, time.Second)
+	if err != nil {
+		warning("dial OpenSSH control master [%s] for agent forwarding failed: %v", param.ctrlSocket, err)
+		return
+	}
+	defer mc.Close()
+
+	// Do not attach the temporary passenger to the user's terminal.
+	stdin, err := os.Open(os.DevNull)
+	if err != nil {
+		warning("open null device for agent forwarding failed: %v", err)
+		return
+	}
+	defer func() { _ = stdin.Close() }()
+
+	stdout, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		warning("open null device for agent forwarding failed: %v", err)
+		return
+	}
+	defer func() { _ = stdout.Close() }()
+
+	stderr, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		warning("open null device for agent forwarding failed: %v", err)
+		return
+	}
+	defer func() { _ = stderr.Close() }()
+
+	req := &muxNewSessionRequest{
+		wantAgent:  true,
+		escapeChar: kMuxEscapeCharNone,
+	}
+
+	// The temporary session is only used to warm up agent forwarding.
+	// Bound the entire operation so a stalled OpenSSH control master
+	// cannot block login indefinitely.
+	if err := mc.conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		debug("set agent forwarding warm-up deadline failed: %v", err)
+		return
+	}
+
+	sid, err := mc.newSession(req, stdin, stdout, stderr)
+	if err != nil {
+		warning("open temporary passenger for agent forwarding failed: %v", err)
+		return
+	}
+
+	code := mc.waitExit(sid, func() {})
+
+	debug("requested agent forwarding through OpenSSH control master [%s] code (%d)", param.ctrlSocket, code)
+}
+
+// requestAgentForward prepares agent forwarding on the control master and requests it for the passenger session.
+func (m *muxMaster) requestAgentForward(session SshSession) (bool, error) {
+	request, err := prepareAgentForwarding(m.client, m.param)
+	if err != nil {
+		return false, err
+	}
+	if !request {
+		warning("control master: agent forwarding is not enabled; mux client agent forwarding request is ignored")
+		return false, nil
+	}
+
+	return session.SendRequest(kAgentRequestName, true, nil)
 }

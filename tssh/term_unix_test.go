@@ -37,19 +37,19 @@ import (
 	"time"
 )
 
-func newTestTerminalController(
+func newTestFgRawCtrl(
 	t *testing.T,
 	raw bool,
 	interval time.Duration,
 	check func() (bool, error),
 	makeRaw func() (*stdinState, error),
 	restore func(*stdinState),
-) *terminalController {
+) *foregroundRawController {
 	t.Helper()
 
-	c := &terminalController{
+	c := &foregroundRawController{
 		raw:             raw,
-		foregroundCh:    make(chan struct{}),
+		fgReadyCh:       make(chan struct{}),
 		contCh:          make(chan os.Signal, 1),
 		wakeCh:          make(chan struct{}, 1),
 		doneCh:          make(chan struct{}),
@@ -83,25 +83,25 @@ func waitForCondition(t *testing.T, fn func() bool) {
 	t.Fatal("condition was not satisfied")
 }
 
-func isControllerForeground(c *terminalController) bool {
+func isFgReady(c *foregroundRawController) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.foreground
+	return c.fgReady
 }
 
-func isControllerRawActive(c *terminalController) bool {
+func isRawActive(c *foregroundRawController) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.rawActive
 }
 
-func controllerCallbackPending(c *terminalController) bool {
+func controllerCallbackPending(c *foregroundRawController) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.callbackPending
 }
 
-func waitForCallback(t *testing.T, c *terminalController, calls chan struct{}) {
+func waitForCallback(t *testing.T, c *foregroundRawController, calls chan struct{}) {
 	t.Helper()
 
 	select {
@@ -115,13 +115,13 @@ func waitForCallback(t *testing.T, c *terminalController, calls chan struct{}) {
 	})
 }
 
-func TestTerminalControllerInitialForeground(t *testing.T) {
+func TestFgRawCtrlInitiallyReady(t *testing.T) {
 	var (
 		rawCount atomic.Int32
 		state    = &stdinState{}
 	)
 
-	c := newTestTerminalController(
+	c := newTestFgRawCtrl(
 		t,
 		true,
 		10*time.Millisecond,
@@ -135,11 +135,11 @@ func TestTerminalControllerInitialForeground(t *testing.T) {
 		nil,
 	)
 
-	if !isControllerForeground(c) {
-		t.Fatal("expected foreground")
+	if !isFgReady(c) {
+		t.Fatal("expected foreground input readiness")
 	}
 
-	if !isControllerRawActive(c) {
+	if !isRawActive(c) {
 		t.Fatal("expected raw mode to be active")
 	}
 
@@ -155,12 +155,12 @@ func TestTerminalControllerInitialForeground(t *testing.T) {
 		t.Fatal("original terminal state was not saved")
 	}
 
-	waited, err := c.waitUntilForeground()
+	waited, err := c.waitUntilFgReady()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if waited {
-		t.Fatal("waitUntilForeground reported waiting while already in foreground")
+		t.Fatal("waitUntilFgReady reported waiting while already ready")
 	}
 
 	if got := rawCount.Load(); got != 1 {
@@ -168,13 +168,13 @@ func TestTerminalControllerInitialForeground(t *testing.T) {
 	}
 }
 
-func TestTerminalControllerBackgroundToForeground(t *testing.T) {
+func TestFgRawCtrlForegroundRecovery(t *testing.T) {
 	var (
 		foreground atomic.Bool
 		rawCount   atomic.Int32
 	)
 
-	c := newTestTerminalController(
+	c := newTestFgRawCtrl(
 		t,
 		true,
 		5*time.Millisecond,
@@ -188,14 +188,14 @@ func TestTerminalControllerBackgroundToForeground(t *testing.T) {
 		nil,
 	)
 
-	if isControllerForeground(c) {
+	if isFgReady(c) {
 		t.Fatal("expected background")
 	}
 
 	result := make(chan error, 1)
 
 	go func() {
-		_, err := c.waitUntilForeground()
+		_, err := c.waitUntilFgReady()
 		result <- err
 	}()
 
@@ -208,14 +208,14 @@ func TestTerminalControllerBackgroundToForeground(t *testing.T) {
 		}
 
 	case <-time.After(time.Second):
-		t.Fatal("waitUntilForeground timed out")
+		t.Fatal("waitUntilFgReady timed out")
 	}
 
-	if !isControllerForeground(c) {
-		t.Fatal("expected foreground")
+	if !isFgReady(c) {
+		t.Fatal("expected foreground input readiness")
 	}
 
-	if !isControllerRawActive(c) {
+	if !isRawActive(c) {
 		t.Fatal("expected raw mode to be active")
 	}
 
@@ -224,7 +224,7 @@ func TestTerminalControllerBackgroundToForeground(t *testing.T) {
 	}
 }
 
-func TestTerminalControllerSIGCONTPreservesOriginalState(t *testing.T) {
+func TestFgRawCtrlSIGCONTPreservesState(t *testing.T) {
 	var (
 		foreground    atomic.Bool
 		rawCount      atomic.Int32
@@ -236,7 +236,7 @@ func TestTerminalControllerSIGCONTPreservesOriginalState(t *testing.T) {
 
 	originalState := &stdinState{fd: 10}
 
-	c := newTestTerminalController(
+	c := newTestFgRawCtrl(
 		t,
 		true,
 		5*time.Millisecond,
@@ -263,7 +263,7 @@ func TestTerminalControllerSIGCONTPreservesOriginalState(t *testing.T) {
 	c.contCh <- syscall.SIGCONT
 
 	waitForCondition(t, func() bool {
-		return !isControllerForeground(c) && !isControllerRawActive(c)
+		return !isFgReady(c) && !isRawActive(c)
 	})
 
 	c.mu.Lock()
@@ -277,12 +277,12 @@ func TestTerminalControllerSIGCONTPreservesOriginalState(t *testing.T) {
 	// Return to the foreground.
 	foreground.Store(true)
 
-	if _, err := c.waitUntilForeground(); err != nil {
+	if _, err := c.waitUntilFgReady(); err != nil {
 		t.Fatal(err)
 	}
 
-	if !isControllerForeground(c) || !isControllerRawActive(c) {
-		t.Fatal("expected foreground with raw mode active")
+	if !isFgReady(c) || !isRawActive(c) {
+		t.Fatal("expected foreground input readiness with raw mode active")
 	}
 
 	if got := rawCount.Load(); got != 2 {
@@ -300,7 +300,7 @@ func TestTerminalControllerSIGCONTPreservesOriginalState(t *testing.T) {
 	}
 }
 
-func TestTerminalControllerRepeatedSIGCONTInForeground(t *testing.T) {
+func TestFgRawCtrlRepeatedSIGCONT(t *testing.T) {
 	var (
 		rawCount      atomic.Int32
 		restoreCount  atomic.Int32
@@ -309,7 +309,7 @@ func TestTerminalControllerRepeatedSIGCONTInForeground(t *testing.T) {
 
 	originalState := &stdinState{fd: 20}
 
-	c := newTestTerminalController(
+	c := newTestFgRawCtrl(
 		t,
 		true,
 		time.Hour,
@@ -353,7 +353,7 @@ func TestTerminalControllerRepeatedSIGCONTInForeground(t *testing.T) {
 		t.Fatal("repeated SIGCONT replaced the original terminal state")
 	}
 
-	if !isControllerRawActive(c) {
+	if !isRawActive(c) {
 		t.Fatal("expected raw mode to be active")
 	}
 
@@ -368,15 +368,15 @@ func TestTerminalControllerRepeatedSIGCONTInForeground(t *testing.T) {
 	}
 }
 
-func TestTerminalControllerWaitRetriesForegroundError(t *testing.T) {
+func TestFgRawCtrlWaitCheckRetry(t *testing.T) {
 	defer disableWarningForTest()()
 
-	expectedErr := errors.New("foreground query failed")
+	expectedErr := errors.New("terminal foreground process group check failed")
 
 	var calls atomic.Int32
 	waitCheckFailed := make(chan struct{})
 
-	c := newTestTerminalController(
+	c := newTestFgRawCtrl(
 		t,
 		false,
 		time.Hour,
@@ -405,14 +405,14 @@ func TestTerminalControllerWaitRetriesForegroundError(t *testing.T) {
 	result := make(chan waitResult, 1)
 
 	go func() {
-		waited, err := c.waitUntilForeground()
+		waited, err := c.waitUntilFgReady()
 		result <- waitResult{waited: waited, err: err}
 	}()
 
 	select {
 	case <-waitCheckFailed:
 	case <-time.After(time.Second):
-		t.Fatal("waitUntilForeground did not perform the expected check")
+		t.Fatal("waitUntilFgReady did not perform the expected check")
 	}
 
 	// Simulate returning to the foreground.
@@ -424,22 +424,22 @@ func TestTerminalControllerWaitRetriesForegroundError(t *testing.T) {
 			t.Fatal(got.err)
 		}
 		if !got.waited {
-			t.Fatal("expected waitUntilForeground to report waiting")
+			t.Fatal("expected waitUntilFgReady to report waiting")
 		}
 	case <-time.After(time.Second):
-		t.Fatal("waitUntilForeground did not recover from foreground check error")
+		t.Fatal("waitUntilFgReady did not recover from foreground check error")
 	}
 
 	if got := calls.Load(); got < 4 {
-		t.Fatalf("foreground checked %d times, want at least 4", got)
+		t.Fatalf("terminal foreground process group check ran %d times, want at least 4", got)
 	}
 
-	if !isControllerForeground(c) {
-		t.Fatal("expected foreground")
+	if !isFgReady(c) {
+		t.Fatal("expected foreground input readiness")
 	}
 }
 
-func TestTerminalControllerWaitRetriesAfterRawError(t *testing.T) {
+func TestFgRawCtrlWaitRawRetry(t *testing.T) {
 	defer disableWarningForTest()()
 
 	var (
@@ -448,7 +448,7 @@ func TestTerminalControllerWaitRetriesAfterRawError(t *testing.T) {
 		rawFailed  = make(chan struct{})
 	)
 
-	c := newTestTerminalController(
+	c := newTestFgRawCtrl(
 		t,
 		true,
 		time.Hour,
@@ -463,7 +463,7 @@ func TestTerminalControllerWaitRetriesAfterRawError(t *testing.T) {
 		func() (*stdinState, error) {
 			if rawCalls.Add(1) == 1 {
 				close(rawFailed)
-				return nil, errors.New("make raw failed")
+				return nil, errors.New("stdin raw mode setup failed")
 			}
 
 			return &stdinState{}, nil
@@ -479,14 +479,14 @@ func TestTerminalControllerWaitRetriesAfterRawError(t *testing.T) {
 	result := make(chan waitResult, 1)
 
 	go func() {
-		waited, err := c.waitUntilForeground()
+		waited, err := c.waitUntilFgReady()
 		result <- waitResult{waited: waited, err: err}
 	}()
 
 	select {
 	case <-rawFailed:
 	case <-time.After(time.Second):
-		t.Fatal("waitUntilForeground did not attempt to make stdin raw")
+		t.Fatal("waitUntilFgReady did not attempt to make stdin raw")
 	}
 
 	// Simulate returning to the foreground. The monitor retries raw mode
@@ -499,32 +499,32 @@ func TestTerminalControllerWaitRetriesAfterRawError(t *testing.T) {
 			t.Fatal(got.err)
 		}
 		if !got.waited {
-			t.Fatal("expected waitUntilForeground to report waiting")
+			t.Fatal("expected waitUntilFgReady to report waiting")
 		}
 	case <-time.After(time.Second):
-		t.Fatal("waitUntilForeground did not recover from make raw error")
+		t.Fatal("waitUntilFgReady did not recover from make raw error")
 	}
 
 	if got := rawCalls.Load(); got != 2 {
 		t.Fatalf("make raw called %d times, want 2", got)
 	}
 
-	if !isControllerForeground(c) {
-		t.Fatal("expected foreground")
+	if !isFgReady(c) {
+		t.Fatal("expected foreground input readiness")
 	}
 
-	if !isControllerRawActive(c) {
+	if !isRawActive(c) {
 		t.Fatal("expected raw mode to be active")
 	}
 }
 
-func TestTerminalControllerCloseRestoresTerminal(t *testing.T) {
+func TestFgRawCtrlCloseRestoresState(t *testing.T) {
 	var (
 		rawCount     atomic.Int32
 		restoreCount atomic.Int32
 	)
 
-	c := newTestTerminalController(
+	c := newTestFgRawCtrl(
 		t,
 		true,
 		10*time.Millisecond,
@@ -556,11 +556,11 @@ func TestTerminalControllerCloseRestoresTerminal(t *testing.T) {
 	c.mu.Unlock()
 
 	if state != nil {
-		t.Fatal("terminal state was not cleared")
+		t.Fatal("state was not cleared")
 	}
 }
 
-func TestTerminalControllerCloseSkipsRestoreInBackground(t *testing.T) {
+func TestFgRawCtrlCloseInBackground(t *testing.T) {
 	var (
 		foreground   atomic.Bool
 		restoreCount atomic.Int32
@@ -568,7 +568,7 @@ func TestTerminalControllerCloseSkipsRestoreInBackground(t *testing.T) {
 
 	foreground.Store(true)
 
-	c := newTestTerminalController(
+	c := newTestFgRawCtrl(
 		t,
 		true,
 		time.Hour,
@@ -594,7 +594,7 @@ func TestTerminalControllerCloseSkipsRestoreInBackground(t *testing.T) {
 		t.Fatal("handleSIGCONT returned true, want false")
 	}
 
-	if isControllerRawActive(c) {
+	if isRawActive(c) {
 		t.Fatal("raw mode should be inactive in the background")
 	}
 
@@ -605,10 +605,10 @@ func TestTerminalControllerCloseSkipsRestoreInBackground(t *testing.T) {
 	}
 }
 
-func TestTerminalControllerCloseWakesWaiter(t *testing.T) {
+func TestFgRawCtrlCloseWakesWaiter(t *testing.T) {
 	var calls atomic.Int32
 
-	c := newTestTerminalController(
+	c := newTestFgRawCtrl(
 		t,
 		false,
 		time.Hour,
@@ -623,7 +623,7 @@ func TestTerminalControllerCloseWakesWaiter(t *testing.T) {
 	result := make(chan error, 1)
 
 	go func() {
-		_, err := c.waitUntilForeground()
+		_, err := c.waitUntilFgReady()
 		result <- err
 	}()
 
@@ -640,14 +640,14 @@ func TestTerminalControllerCloseWakesWaiter(t *testing.T) {
 		}
 
 	case <-time.After(time.Second):
-		t.Fatal("waitUntilForeground did not exit after Close")
+		t.Fatal("waitUntilFgReady did not exit after Close")
 	}
 }
 
-func TestTerminalControllerRawDisabled(t *testing.T) {
+func TestFgRawCtrlRawDisabled(t *testing.T) {
 	var rawCount atomic.Int32
 
-	c := newTestTerminalController(
+	c := newTestFgRawCtrl(
 		t,
 		false,
 		10*time.Millisecond,
@@ -661,12 +661,12 @@ func TestTerminalControllerRawDisabled(t *testing.T) {
 		nil,
 	)
 
-	waited, err := c.waitUntilForeground()
+	waited, err := c.waitUntilFgReady()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if waited {
-		t.Fatal("waitUntilForeground reported waiting while already in foreground")
+		t.Fatal("waitUntilFgReady reported waiting while already ready")
 	}
 
 	if got := rawCount.Load(); got != 0 {
@@ -676,14 +676,14 @@ func TestTerminalControllerRawDisabled(t *testing.T) {
 	c.Close()
 }
 
-func TestTerminalControllerMonitorRetriesAfterForegroundError(t *testing.T) {
+func TestFgRawCtrlMonitorCheckRetry(t *testing.T) {
 	defer disableWarningForTest()()
 
-	expectedErr := errors.New("foreground query failed")
+	expectedErr := errors.New("terminal foreground process group check failed")
 
 	var calls atomic.Int32
 
-	c := newTestTerminalController(
+	c := newTestFgRawCtrl(
 		t,
 		false,
 		5*time.Millisecond,
@@ -706,25 +706,25 @@ func TestTerminalControllerMonitorRetriesAfterForegroundError(t *testing.T) {
 	defer c.Close()
 
 	waitForCondition(t, func() bool {
-		return isControllerForeground(c)
+		return isFgReady(c)
 	})
 
 	if got := calls.Load(); got < 3 {
-		t.Fatalf("foreground checked %d times, want at least 3", got)
+		t.Fatalf("terminal foreground process group check ran %d times, want at least 3", got)
 	}
 }
 
-func TestTerminalControllerMonitorRetriesAfterRawError(t *testing.T) {
+func TestFgRawCtrlMonitorRawRetry(t *testing.T) {
 	defer disableWarningForTest()()
 
-	expectedErr := errors.New("make raw failed")
+	expectedErr := errors.New("stdin raw mode setup failed")
 
 	var (
 		foreground atomic.Bool
 		rawCalls   atomic.Int32
 	)
 
-	c := newTestTerminalController(
+	c := newTestFgRawCtrl(
 		t,
 		true,
 		5*time.Millisecond,
@@ -744,25 +744,25 @@ func TestTerminalControllerMonitorRetriesAfterRawError(t *testing.T) {
 	foreground.Store(true)
 
 	waitForCondition(t, func() bool {
-		return isControllerRawActive(c)
+		return isRawActive(c)
 	})
 
 	if got := rawCalls.Load(); got < 2 {
 		t.Fatalf("make raw called %d times, want at least 2", got)
 	}
 
-	if !isControllerForeground(c) {
-		t.Fatal("expected foreground")
+	if !isFgReady(c) {
+		t.Fatal("expected foreground input readiness")
 	}
 }
 
-func TestTerminalControllerWaitFailsAfterRepeatedForegroundErrors(t *testing.T) {
+func TestFgRawCtrlWaitCheckLimit(t *testing.T) {
 	defer disableWarningForTest()()
 
-	expectedErr := errors.New("foreground query failed")
+	expectedErr := errors.New("terminal foreground process group check failed")
 	var calls atomic.Int32
 
-	c := newTestTerminalController(
+	c := newTestFgRawCtrl(
 		t,
 		false,
 		2*time.Millisecond,
@@ -781,7 +781,7 @@ func TestTerminalControllerWaitFailsAfterRepeatedForegroundErrors(t *testing.T) 
 	result := make(chan error, 1)
 
 	go func() {
-		_, err := c.waitUntilForeground()
+		_, err := c.waitUntilFgReady()
 		result <- err
 	}()
 
@@ -791,15 +791,15 @@ func TestTerminalControllerWaitFailsAfterRepeatedForegroundErrors(t *testing.T) 
 			t.Fatal("expected an error after repeated foreground check failures")
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("waitUntilForeground did not return after repeated foreground check failures")
+		t.Fatal("waitUntilFgReady did not return after repeated foreground check failures")
 	}
 
-	if got := calls.Load(); got < kMaxTerminalFailures {
-		t.Fatalf("foreground check called %d times; want at least %d", got, kMaxTerminalFailures)
+	if got := calls.Load(); got < kMaxFgRawFailures {
+		t.Fatalf("terminal foreground process group check called %d times; want at least %d", got, kMaxFgRawFailures)
 	}
 }
 
-func TestTerminalControllerWaitFailsAfterRepeatedRawErrors(t *testing.T) {
+func TestFgRawCtrlWaitRawLimit(t *testing.T) {
 	defer disableWarningForTest()()
 
 	var (
@@ -807,7 +807,7 @@ func TestTerminalControllerWaitFailsAfterRepeatedRawErrors(t *testing.T) {
 		rawCalls   atomic.Int32
 	)
 
-	c := newTestTerminalController(
+	c := newTestFgRawCtrl(
 		t,
 		true,
 		2*time.Millisecond,
@@ -816,7 +816,7 @@ func TestTerminalControllerWaitFailsAfterRepeatedRawErrors(t *testing.T) {
 		},
 		func() (*stdinState, error) {
 			rawCalls.Add(1)
-			return nil, errors.New("reapply raw mode failed")
+			return nil, errors.New("stdin raw mode reapplication failed")
 		},
 		nil,
 	)
@@ -829,7 +829,7 @@ func TestTerminalControllerWaitFailsAfterRepeatedRawErrors(t *testing.T) {
 	result := make(chan error, 1)
 
 	go func() {
-		_, err := c.waitUntilForeground()
+		_, err := c.waitUntilFgReady()
 		result <- err
 	}()
 
@@ -839,41 +839,41 @@ func TestTerminalControllerWaitFailsAfterRepeatedRawErrors(t *testing.T) {
 			t.Fatal("expected an error after repeated raw mode reapplication failures")
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("waitUntilForeground did not return after repeated raw mode reapplication failures")
+		t.Fatal("waitUntilFgReady did not return after repeated raw mode reapplication failures")
 	}
 
-	if got := rawCalls.Load(); got < kMaxTerminalFailures {
-		t.Fatalf("raw mode reapplication attempted %d times; want at least %d", got, kMaxTerminalFailures)
+	if got := rawCalls.Load(); got < kMaxFgRawFailures {
+		t.Fatalf("raw mode reapplication attempted %d times; want at least %d", got, kMaxFgRawFailures)
 	}
 }
 
-func TestTerminalControllerOnForeground(t *testing.T) {
+func TestFgRawCtrlCallback(t *testing.T) {
 	calls := make(chan struct{}, 4)
 
-	c := &terminalController{
-		foregroundCh: make(chan struct{}),
+	c := &foregroundRawController{
+		fgReadyCh: make(chan struct{}),
 		onForeground: func() {
 			calls <- struct{}{}
 		},
 	}
 
-	setForeground := func(fg bool) {
+	setReady := func(ready bool) {
 		c.mu.Lock()
-		c.setForegroundLocked(fg)
+		c.setFgReadyLocked(ready)
 		c.mu.Unlock()
 	}
 
-	setForeground(true)
+	setReady(true)
 	waitForCallback(t, c, calls)
 
 	// Already foreground: do not invoke again.
-	setForeground(true)
+	setReady(true)
 
 	// Foreground -> background.
-	setForeground(false)
+	setReady(false)
 
 	// Background -> foreground.
-	setForeground(true)
+	setReady(true)
 	waitForCallback(t, c, calls)
 
 	// No additional callback should be pending.
@@ -884,15 +884,15 @@ func TestTerminalControllerOnForeground(t *testing.T) {
 	}
 }
 
-func TestTerminalControllerOnForegroundAfterSIGCONT(t *testing.T) {
+func TestFgRawCtrlCallbackAfterSIGCONT(t *testing.T) {
 	calls := make(chan struct{}, 4)
 
 	var foreground atomic.Bool
 	foreground.Store(true)
 
-	c := &terminalController{
-		foreground:   true,
-		foregroundCh: make(chan struct{}),
+	c := &foregroundRawController{
+		fgReady:   true,
+		fgReadyCh: make(chan struct{}),
 		checkForeground: func() (bool, error) {
 			return foreground.Load(), nil
 		},
@@ -904,7 +904,7 @@ func TestTerminalControllerOnForegroundAfterSIGCONT(t *testing.T) {
 	// SIGCONT while already in the foreground should request a redraw.
 	ok, err := c.handleSIGCONT()
 	if err != nil {
-		t.Fatalf("handleSIGCONT failed: %v", err)
+		t.Fatalf("SIGCONT handling failed: %v", err)
 	}
 	if !ok {
 		t.Fatal("handleSIGCONT returned false, want true")
@@ -917,7 +917,7 @@ func TestTerminalControllerOnForegroundAfterSIGCONT(t *testing.T) {
 
 	ok, err = c.handleSIGCONT()
 	if err != nil {
-		t.Fatalf("handleSIGCONT failed: %v", err)
+		t.Fatalf("SIGCONT handling failed: %v", err)
 	}
 	if ok {
 		t.Fatal("handleSIGCONT returned true, want false")
@@ -933,14 +933,14 @@ func TestTerminalControllerOnForegroundAfterSIGCONT(t *testing.T) {
 	foreground.Store(true)
 
 	c.mu.Lock()
-	c.setForegroundLocked(true)
+	c.setFgReadyLocked(true)
 	c.mu.Unlock()
 
 	waitForCallback(t, c, calls)
 
 	// Repeated foreground checks must not trigger another callback.
 	c.mu.Lock()
-	c.setForegroundLocked(true)
+	c.setFgReadyLocked(true)
 	c.mu.Unlock()
 
 	select {
@@ -978,13 +978,13 @@ func (*forwardInputTestWriter) Close() error {
 	return nil
 }
 
-func TestForwardInputResumesAfterBackgroundEIO(t *testing.T) {
+func TestForwardInputResumesFromBackground(t *testing.T) {
 	var foreground atomic.Bool
 
-	terminal := &terminalController{
-		foregroundCh: make(chan struct{}),
-		wakeCh:       make(chan struct{}, 1),
-		doneCh:       make(chan struct{}),
+	fgRawCtrl := &foregroundRawController{
+		fgReadyCh: make(chan struct{}),
+		wakeCh:    make(chan struct{}, 1),
+		doneCh:    make(chan struct{}),
 		checkForeground: func() (bool, error) {
 			return foreground.Load(), nil
 		},
@@ -996,13 +996,13 @@ func TestForwardInputResumesAfterBackgroundEIO(t *testing.T) {
 	go func() {
 		defer close(monitorDone)
 
-		<-terminal.wakeCh
+		<-fgRawCtrl.wakeCh
 
 		foreground.Store(true)
 
-		terminal.mu.Lock()
-		terminal.setForegroundLocked(true)
-		terminal.mu.Unlock()
+		fgRawCtrl.mu.Lock()
+		fgRawCtrl.setFgReadyLocked(true)
+		fgRawCtrl.mu.Unlock()
 	}()
 
 	reader := &forwardInputTestReader{
@@ -1013,17 +1013,17 @@ func TestForwardInputResumesAfterBackgroundEIO(t *testing.T) {
 	}
 	writer := &forwardInputTestWriter{}
 
-	conn := &sshConnection{
-		param:    &sshParam{args: &sshArgs{}},
-		terminal: terminal,
+	f := &stdioForwarder{
+		localStdin: reader,
+		sessIO:     &sessionIO{serverIn: writer},
+		fgRawCtrl:  fgRawCtrl,
 	}
-
-	forwardInput(reader, writer, false, 0, 0, conn)
+	f.forwardInput(false)
 
 	select {
 	case <-monitorDone:
 	case <-time.After(time.Second):
-		t.Fatal("foreground monitor did not exit")
+		t.Fatal("foreground recovery monitor did not exit")
 	}
 
 	if got := writer.String(); got != "input" {
@@ -1035,14 +1035,14 @@ func TestForwardInputResumesAfterBackgroundEIO(t *testing.T) {
 	}
 }
 
-func TestForwardInputStopsAfterRepeatedForegroundEIO(t *testing.T) {
+func TestForwardInputStopsOnRepeatedEIO(t *testing.T) {
 	defer disableWarningForTest()()
 
-	terminal := &terminalController{
-		foreground:   true,
-		foregroundCh: make(chan struct{}),
-		wakeCh:       make(chan struct{}, 1),
-		doneCh:       make(chan struct{}),
+	fgRawCtrl := &foregroundRawController{
+		fgReady:   true,
+		fgReadyCh: make(chan struct{}),
+		wakeCh:    make(chan struct{}, 1),
+		doneCh:    make(chan struct{}),
 		checkForeground: func() (bool, error) {
 			return true, nil
 		},
@@ -1056,26 +1056,26 @@ func TestForwardInputStopsAfterRepeatedForegroundEIO(t *testing.T) {
 	}
 	writer := &forwardInputTestWriter{}
 
-	conn := &sshConnection{
-		param:    &sshParam{args: &sshArgs{}},
-		terminal: terminal,
+	f := &stdioForwarder{
+		localStdin: reader,
+		sessIO:     &sessionIO{serverIn: writer},
+		fgRawCtrl:  fgRawCtrl,
 	}
-
-	forwardInput(reader, writer, false, 0, 0, conn)
+	f.forwardInput(false)
 
 	if reader.calls != 2 {
 		t.Fatalf("reader called %d times, want 2", reader.calls)
 	}
 }
 
-func TestForwardInputResetsForegroundEIOAfterSuccessfulRead(t *testing.T) {
+func TestForwardInputClearsEIOAfterRead(t *testing.T) {
 	defer disableWarningForTest()()
 
-	terminal := &terminalController{
-		foreground:   true,
-		foregroundCh: make(chan struct{}),
-		wakeCh:       make(chan struct{}, 1),
-		doneCh:       make(chan struct{}),
+	fgRawCtrl := &foregroundRawController{
+		fgReady:   true,
+		fgReadyCh: make(chan struct{}),
+		wakeCh:    make(chan struct{}, 1),
+		doneCh:    make(chan struct{}),
 		checkForeground: func() (bool, error) {
 			return true, nil
 		},
@@ -1091,12 +1091,12 @@ func TestForwardInputResetsForegroundEIOAfterSuccessfulRead(t *testing.T) {
 	}
 	writer := &forwardInputTestWriter{}
 
-	conn := &sshConnection{
-		param:    &sshParam{args: &sshArgs{}},
-		terminal: terminal,
+	f := &stdioForwarder{
+		localStdin: reader,
+		sessIO:     &sessionIO{serverIn: writer},
+		fgRawCtrl:  fgRawCtrl,
 	}
-
-	forwardInput(reader, writer, false, 0, 0, conn)
+	f.forwardInput(false)
 
 	if got := writer.String(); got != "ab" {
 		t.Fatalf("forwarded input = %q, want %q", got, "ab")

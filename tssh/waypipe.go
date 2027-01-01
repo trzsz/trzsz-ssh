@@ -39,32 +39,51 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-func enableWaypipe(sshConn *sshConnection) error {
-	if !sshConn.tty || !strings.EqualFold(getExOptionConfig(sshConn.param.args, "EnableWaypipe"), "yes") {
-		return nil
+type waypipeSetup struct {
+	command      string
+	clientSocket string
+	serverSocket string
+}
+
+func prepareWaypipe(param *sshParam) (*waypipeSetup, error) {
+	if !param.requestTTY || !strings.EqualFold(getExOptionConfig(param.args, "EnableWaypipe"), "yes") {
+		return nil, nil
 	}
 	if os.Getenv("WAYLAND_DISPLAY") == "" {
 		warning("waypipe is not working since environment variable WAYLAND_DISPLAY is not set")
-		return nil
+		return nil, nil
 	}
 
 	token, err := generateRandomToken(8)
 	if err != nil {
-		return fmt.Errorf("generate random token for waypipe failed: %v", err)
+		return nil, fmt.Errorf("generate random token for waypipe failed: %v", err)
 	}
 
-	clientSocket, err := runWaypipeClient(sshConn.param.args, token)
+	clientSocket, err := runWaypipeClient(param.args, token)
 	if err != nil {
-		return fmt.Errorf("run waypipe client failed: %v", err)
+		return nil, fmt.Errorf("run waypipe client failed: %v", err)
 	}
 
-	cmd, serverSocket := getWaypipeServerCmd(sshConn.param.args, sshConn.cmd, token)
-	sshConn.cmd = cmd
+	serverCmd, serverSocket := getWaypipeServerCmd(param.args, param.remoteCommand, token)
+	return &waypipeSetup{
+		command:      serverCmd,
+		clientSocket: clientSocket,
+		serverSocket: serverSocket,
+	}, nil
+}
 
-	if err := remoteForwardSocket(sshConn.client, clientSocket, serverSocket); err != nil {
+func enableWaypipe(sshConn *sshConnection) error {
+	param := sshConn.param
+	setup, err := prepareWaypipe(param)
+	if err != nil || setup == nil {
+		return err
+	}
+
+	if err := remoteForwardSocket(sshConn.client, setup.clientSocket, setup.serverSocket); err != nil {
 		return fmt.Errorf("remote forward socket for waypipe failed: %v", err)
 	}
 
+	param.remoteCommand = setup.command
 	return nil
 }
 

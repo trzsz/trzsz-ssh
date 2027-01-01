@@ -497,23 +497,35 @@ func udpReconnectExitKeyName(key byte) string {
 }
 
 func setupUdpNotification(sshConn *sshConnection) {
-	if lastJumpUdpClient == nil || !isTerminal || !sshConn.tty {
+	if lastJumpUdpClient == nil || !isTerminal || !sshConn.param.requestTTY {
 		return
 	}
 
+	args := sshConn.param.args
 	ni := notifInterceptor{client: lastJumpUdpClient, interceptChan: make(chan byte, 1)}
-	ni.noticeOnTop = !strings.EqualFold(getExOptionConfig(sshConn.param.args, "ShowNotificationOnTop"), "no")
-	ni.showFullNotif.Store(!strings.EqualFold(getExOptionConfig(sshConn.param.args, "ShowFullNotifications"), "no"))
-	ni.exitKey = parseUdpReconnectExitKey(getExOptionConfig(sshConn.param.args, "UdpReconnectExitKey"))
+	ni.noticeOnTop = !strings.EqualFold(getExOptionConfig(args, "ShowNotificationOnTop"), "no")
+	ni.showFullNotif.Store(!strings.EqualFold(getExOptionConfig(args, "ShowFullNotifications"), "no"))
+	ni.exitKey = parseUdpReconnectExitKey(getExOptionConfig(args, "UdpReconnectExitKey"))
 
 	inReader, inWriter := io.Pipe()
 	outReader, outWriter := io.Pipe()
 	errReader, errWriter := io.Pipe()
 
-	go ni.forwardInput(inReader, sshConn.serverIn)
-	go ni.forwardOutput(sshConn.serverOut, outWriter)
-	go ni.forwardOutput(sshConn.serverErr, errWriter)
+	serverIn, serverOut, serverErr, err := sshConn.io.replaceServerStreams(inWriter, outReader, errReader)
+	if err != nil {
+		_ = inReader.Close()
+		_ = inWriter.Close()
+		_ = outReader.Close()
+		_ = outWriter.Close()
+		_ = errReader.Close()
+		_ = errWriter.Close()
+		warning("replace UDP notification streams failed: %v", err)
+		return
+	}
+
+	go ni.forwardInput(inReader, serverIn)
+	go ni.forwardOutput(serverOut, outWriter)
+	go ni.forwardOutput(serverErr, errWriter)
 
 	lastJumpUdpClient.notifInterceptor = &ni
-	sshConn.serverIn, sshConn.serverOut, sshConn.serverErr = inWriter, outReader, errReader
 }
