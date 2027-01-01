@@ -188,11 +188,6 @@ func TestEnvironmentVariables(t *testing.T) {
 	require.NotNil(forward)
 	assert.Equal("/home/penny/a.sock", forward.bindAddr)
 	assert.Equal("/home/penny/b.sock", forward.destAddr)
-
-	param.args.ControlPath = "${TSSH_TEST_DIR}/%r@%h"
-	socket, err := resolveControlSocket(param)
-	require.Nil(err)
-	assert.Equal("/home/penny/remote@127.0.0.1", socket)
 }
 
 func TestProxyJumpToken(t *testing.T) {

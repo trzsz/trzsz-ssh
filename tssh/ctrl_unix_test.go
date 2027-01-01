@@ -688,3 +688,22 @@ func TestOpenSSHControlMasterLifecycle(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveControlSocketEnv(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+
+	t.Setenv("TSSH_TEST_DIR", "/home/penny")
+
+	param := &sshParam{
+		args: &sshArgs{
+			ControlPath: "${TSSH_TEST_DIR}/%r@%h",
+		},
+		serverHost: "127.0.0.1",
+		loginUser:  "remote",
+	}
+
+	socket, err := resolveControlSocket(param)
+	require.NoError(err)
+	assert.Equal("/home/penny/remote@127.0.0.1", socket)
+}

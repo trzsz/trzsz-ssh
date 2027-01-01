@@ -39,20 +39,6 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-func suppressStderr(t *testing.T) func() {
-	t.Helper()
-
-	oldStderr := os.Stderr
-	nullFile, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	require.NoError(t, err)
-	os.Stderr = nullFile
-
-	return func() {
-		os.Stderr = oldStderr
-		_ = nullFile.Close()
-	}
-}
-
 // newTestMuxMaster starts a control master on a temporary control socket; terminate replaces the
 // process exit of a MUX_C_TERMINATE request (nil for tests that never send one).
 func newTestMuxMaster(t *testing.T, backend SshClient, terminate func()) (*muxMaster, string) {

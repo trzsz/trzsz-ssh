@@ -25,9 +25,11 @@ SOFTWARE.
 package tssh
 
 import (
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func disableWarningForTest() func() {
@@ -46,6 +48,20 @@ func setUserHomeDirForTest(home string) func() {
 	oldUserHomeDir := userHomeDir
 	userHomeDir = home
 	return func() { userHomeDir = oldUserHomeDir }
+}
+
+func suppressStderr(t *testing.T) func() {
+	t.Helper()
+
+	oldStderr := os.Stderr
+	nullFile, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	require.NoError(t, err)
+	os.Stderr = nullFile
+
+	return func() {
+		os.Stderr = oldStderr
+		_ = nullFile.Close()
+	}
 }
 
 func TestConvertSshTime(t *testing.T) {
