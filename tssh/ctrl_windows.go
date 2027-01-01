@@ -26,39 +26,43 @@ package tssh
 
 import (
 	"errors"
+	"os"
 	"strings"
 )
 
 const kOpenSSH = "ssh.exe"
 
-func execControlCmd(_ *sshArgs, _ string) int {
-	warning("controlling the multiplexing master process is not supported on Windows")
+var muxPersistNotify *os.File
+
+func execControlCmd(*sshArgs) int {
+	warning("commands for the control master are not supported on Windows")
 	return kExitCodeToolsError
 }
 
 type muxMaster struct{}
 
-func startMuxMaster(_ *sshParam, _ SshClient, _ string) (*muxMaster, error) {
+func startMuxMaster(*sshParam, SshClient, *forwardManager) (*muxMaster, error) {
 	return nil, errors.New("ControlMaster is not supported on Windows")
 }
 
-func waitMuxMasterClients(_ *sshConnection) {}
+func waitMuxMasterClients(*sshConnection) {}
 
-func setMuxMastersConnection(_ *sshConnection) {}
+func setMuxMastersConnection(*sshConnection) {}
 
-func notifyMuxPassengersConnLost(_ *sshUdpClient) {}
+func notifyMuxPassengersConnLost(*sshUdpClient) {}
 
-func runAsMuxPassenger(_ *sshParam) (int, bool) { return 0, false }
-
-func isMuxPersistMaster() bool { return false }
-
-func runMuxPersistMaster(_ *sshParam) (int, error) {
-	return kExitCodeToolsError, errors.New("ControlPersist is not supported on Windows")
+func initControlMultiplexing(*sshArgs) error {
+	return nil
 }
 
-func startMuxPersistMaster(_ *sshParam) (int, bool) { return 0, false }
+func runMuxPersistMaster(*sshConnection) error {
+	return nil
+}
 
-func connectViaControl(param *sshParam) SshClient {
+// sshPortForwardViaMuxMaster is a build stub; controlClient is always false on Windows.
+func sshPortForwardViaMuxMaster(string, []*forwardSpec) {}
+
+func handleControlMultiplexing(param *sshParam) (SshClient, error) {
 	ctrlPath := param.args.ControlPath
 	if ctrlPath == "" {
 		ctrlPath = getOptionConfig(param.args, "ControlPath")
@@ -77,9 +81,9 @@ func connectViaControl(param *sshParam) SshClient {
 	}
 
 	if ctrlPath == "" || strings.EqualFold(ctrlPath, "none") {
-		return nil
+		return nil, nil
 	}
 
 	warning("ControlPath is not supported on Windows")
-	return nil
+	return nil, nil
 }

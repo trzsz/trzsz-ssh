@@ -40,17 +40,20 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// ControlPersist as in OpenSSH: the first login starts the control master in the background
-// and runs its own session as a client of it, so the master outlives that session.
-
-// kMuxPersistEnv marks the background master process; the result of its login is reported
-// to the starting process through the pipe on file descriptor 3.
-const kMuxPersistEnv = "TSSH_MUX_PERSIST_MASTER"
+// kMuxPersistEnv marks the background tssh control master process. The starting
+// process receives the login result through the pipe on file descriptor 3.
+const kMuxPersistEnv = "TRZSZ-SSH-MUX-PERSIST-MASTER"
 
 const kMuxPersistReady = "ok\n"
 
-// getControlPersist reports whether ControlPersist is enabled and how long the master
-// stays alive after the last client disconnected (0 means until it is told to exit).
+// muxPersistNotify is the startup notification pipe inherited as fd 3 by a
+// tssh persist helper. A non-nil value identifies helper mode even after the
+// pipe has been closed.
+var muxPersistNotify *os.File
+
+// getControlPersist reports whether ControlPersist is enabled and how long the
+// control master stays alive. The timeout starts after the last client disconnects;
+// 0 means the control master stays alive until an exit request.
 func getControlPersist(args *sshArgs) (bool, time.Duration) {
 	persist := getOptionConfig(args, "ControlPersist")
 	switch strings.ToLower(persist) {
@@ -67,73 +70,61 @@ func getControlPersist(args *sshArgs) (bool, time.Duration) {
 	return true, time.Duration(seconds) * time.Second
 }
 
-func isMuxPersistMaster() bool {
-	return os.Getenv(kMuxPersistEnv) != ""
-}
-
-// startMuxPersistMaster starts a background control master for ControlPersist and attaches
-// to it. The master logs in on this terminal, so prompts work as usual. Returns false if no
-// background master is used; the normal login follows.
-func startMuxPersistMaster(param *sshParam) (int, bool) {
+// spawnMuxPersistMaster starts a separate tssh persist helper for this SSH hop.
+// It waits for the child to report that the tssh control socket is ready or
+// exit before becoming ready.
+func spawnMuxPersistMaster(param *sshParam) (int, error) {
 	args := param.args
-	persist, _ := getControlPersist(args)
-	if !persist {
-		return 0, false
-	}
-	master, auto := getControlMasterMode(args)
-	if !master && !auto {
-		return 0, false
-	}
-	ctrlPath := resolveControlPath(param)
-	if ctrlPath == "" {
-		return 0, false
-	}
-	socket, err := resolveControlSocket(param, ctrlPath)
-	if err != nil {
-		return 0, false
-	}
-	// an existing socket is either a running master or refused for -M, see connectViaControl
-	if isFileExist(socket) && (master || !removeStaleMuxSocket(socket)) {
-		return 0, false
-	}
-
-	code, err := spawnMuxPersistMaster(os.Args[1:])
-	if err != nil {
-		if code != 0 {
-			// the background master failed to log in and has reported why
-			return code, true
+	var newArgs []string
+	if param.asProxy {
+		newArgs = []string{os.Args[0]}
+		if enableDebugLogging {
+			newArgs = append(newArgs, "--debug")
+			if debugLogPath != "" {
+				newArgs = append(newArgs, "--debug-file", debugLogPath)
+			}
 		}
-		warning("start control master in background failed: %v", err)
-		return 0, false
+		if param.udpMode != param.configUdpMode {
+			switch param.udpMode {
+			case kUdpModeYes:
+				newArgs = append(newArgs, "--udp")
+			case kUdpModeKcp:
+				newArgs = append(newArgs, "--kcp")
+			case kUdpModeQuic:
+				newArgs = append(newArgs, "--quic")
+			}
+		}
+		if args.ConfigFile != "" {
+			newArgs = append(newArgs, "-F", args.ConfigFile)
+		}
+		if args.ExConfigFile != "" {
+			newArgs = append(newArgs, "--ex-config", args.ExConfigFile)
+		}
+		if args.DNS != "" {
+			newArgs = append(newArgs, "--dns", args.DNS)
+		}
+		newArgs = append(newArgs, args.originalDest)
+	} else {
+		// keep the original command-line options for the main target.
+		var err error
+		newArgs, err = replaceOrAppendDest(os.Args, args.cmdLineDest, args.originalDest, []string{"--reconnect"})
+		if err != nil {
+			return 0, err
+		}
 	}
-	debug("control master for [%s] is running in background on [%s]", args.Destination, socket)
 
-	// the background master owns the forwardings of the command line
-	param.muxPersisted = true
-	if code, ok := runAsMuxPassenger(param); ok {
-		return code, true
-	}
-	// features that need proxy mode connect to the background master in connectViaControl
-	return 0, false
-}
-
-// spawnMuxPersistMaster runs this program again as the background master and waits for its login.
-// On a failed login it returns the exit code of the background process.
-func spawnMuxPersistMaster(argv []string) (int, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		return 0, err
-	}
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = reader.Close() }()
 
-	cmd := exec.Command(exe, argv...)
-	cmd.Env = append(os.Environ(), kMuxPersistEnv+"=1")
+	cmd := exec.Command(getExePath(newArgs[0]), newArgs[1:]...)
+	cmd.Args = newArgs
+	cmd.Env = append(os.Environ(), kMuxPersistEnv+"=TRUE")
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.ExtraFiles = []*os.File{writer}
+
 	err = cmd.Start()
 	_ = writer.Close() // Close the parent's write end to allow EOF.
 	if err != nil {
@@ -147,7 +138,7 @@ func spawnMuxPersistMaster(argv []string) (int, error) {
 		result <- line
 	}()
 
-	// Ctrl+C reaches the background master as well while it is logging in
+	// Ctrl+C reaches the background control master as well while it is logging in
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigCh)
@@ -170,50 +161,70 @@ func spawnMuxPersistMaster(argv []string) (int, error) {
 	return kExitCodeLoginFailed, fmt.Errorf("background control master exited: %v", err)
 }
 
-// runMuxPersistMaster runs the background master: log in, listen on the control socket,
-// detach from the terminal and serve clients until it can exit.
-func runMuxPersistMaster(param *sshParam) (int, error) {
-	notify := os.NewFile(3, "mux-persist")
-	_ = os.Unsetenv(kMuxPersistEnv)
-	if notify == nil {
-		return kExitCodeToolsError, errors.New("control master started without notify pipe")
+// initControlMultiplexing initializes process-wide multiplexing state.
+// It must run before background() so a persist helper can disable an
+// inherited -f option before the generic background launcher handles it.
+func initControlMultiplexing(args *sshArgs) error {
+	if os.Getenv(kMuxPersistEnv) == "TRUE" {
+		// Remove the marker before starting any child processes, such as ProxyCommand.
+		_ = os.Unsetenv(kMuxPersistEnv)
+
+		muxPersistNotify = os.NewFile(3, "mux-persist")
+		if muxPersistNotify == nil {
+			return errors.New("tssh control master started without notify pipe")
+		}
+		addOnExitFunc(func() { _ = muxPersistNotify.Close() })
+
+		// Prevent child processes from inheriting the notification pipe.
+		syscall.CloseOnExec(int(muxPersistNotify.Fd()))
+
+		// The persist helper is already running in a separate process.
+		// Disable background mode to avoid spawning another child process.
+		args.Background = false
 	}
-	defer func() { _ = notify.Close() }()
-	// processes started during the login, e.g. a ProxyCommand, must not inherit the pipe
-	syscall.CloseOnExec(int(notify.Fd()))
 
-	args := param.args
-	// the starting process checked the socket is free; the clients run the sessions
-	args.ControlMaster = true
-	args.NoCommand = true
-	_, timeout := getControlPersist(args)
+	// Allow the top-level login to be completed through a passenger session.
+	args.allowPassenger = true
+	return nil
+}
 
-	sshConn, err := sshConnectWithParam(param)
-	if err != nil {
-		return kExitCodeLoginFailed, err
+// runMuxPersistMaster takes ownership of the established SSH connection in a
+// persist helper. It detaches the helper, notifies the parent that the tssh
+// control socket is ready, and serves mux clients until the control master exits.
+// It does nothing in ordinary client processes.
+func runMuxPersistMaster(sshConn *sshConnection) error {
+	if muxPersistNotify == nil {
+		return nil
 	}
-	defer func() {
-		cleanupOnClose()
-		sshConn.Close()
-	}()
 
-	m := findMuxMaster(param.muxMasterPath)
+	defer sshConn.Close()
+
+	sshConn.param.muxHandled = true
+
+	if !sshConn.param.asMuxMaster {
+		sshConn.param.muxExitCode = kExitCodeMuxPersist
+		return errors.New("persist helper did not become the tssh control master")
+	}
+
+	m := findMuxMaster(sshConn.param.ctrlSocket)
 	if m == nil {
-		return kExitCodeLoginFailed, errors.New("control master is not listening")
+		sshConn.param.muxExitCode = kExitCodeMuxPersist
+		return errors.New("tssh control master is not listening")
 	}
-
-	sshPortForward(sshConn)
 
 	if err := detachFromTerminal(); err != nil {
-		return kExitCodeToolsError, fmt.Errorf("detach control master from terminal failed: %v", err)
+		sshConn.param.muxExitCode = kExitCodeMuxPersist
+		return fmt.Errorf("detach persist helper from terminal failed: %v", err)
 	}
-	if _, err := notify.WriteString(kMuxPersistReady); err != nil {
-		return kExitCodeToolsError, err
+	if _, err := muxPersistNotify.WriteString(kMuxPersistReady); err != nil {
+		sshConn.param.muxExitCode = kExitCodeMuxPersist
+		return err
 	}
-	_ = notify.Close()
+	_ = muxPersistNotify.Close()
 
+	_, timeout := getControlPersist(sshConn.param.args)
 	m.persist(sshConn, timeout)
-	return 0, nil
+	return nil
 }
 
 func findMuxMaster(socket string) *muxMaster {
@@ -227,28 +238,41 @@ func findMuxMaster(socket string) *muxMaster {
 	return nil
 }
 
-// detachFromTerminal starts a new session without controlling terminal and points the
-// standard file descriptors to /dev/null, so the master survives the terminal closing.
+// detachFromTerminal starts a new session without a controlling terminal and redirects
+// stdin and stdout to /dev/null. It also redirects stderr unless debug logging is enabled,
+// in which case the inherited stderr is preserved for debug output.
 func detachFromTerminal() error {
 	if _, err := syscall.Setsid(); err != nil {
 		return err
 	}
+
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = devNull.Close() }()
-	for _, fd := range []int{0, 1, 2} {
+
+	for _, fd := range []int{0, 1} {
 		if err := unix.Dup2(int(devNull.Fd()), fd); err != nil {
 			return err
 		}
 	}
+
+	if !enableDebugLogging {
+		if err := unix.Dup2(int(devNull.Fd()), 2); err != nil {
+			return err
+		}
+	}
+
 	isTerminal = false
 	return nil
 }
 
-// persist keeps the background master running until the connection is gone, it is told to
-// exit, or no client was connected for timeout (0 waits for an exit request).
+// persist keeps the background control master running while its upstream
+// connection remains active. It exits when the upstream connection closes,
+// an exit request or termination signal is received, or the socket stops
+// listening and no clients remain. It also exits when the idle timeout
+// expires with no clients (0 disables the idle timeout).
 func (m *muxMaster) persist(sshConn *sshConnection, timeout time.Duration) {
 	lost := make(chan struct{})
 	go func() {

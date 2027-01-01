@@ -32,6 +32,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,6 +46,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"golang.org/x/term"
 )
 
 const (
@@ -64,6 +66,8 @@ const (
 	kExitCodeReconnect   = 24
 	kExitCodeAttachFail  = 25
 	kExitCodeCanceled    = 26
+	kExitCodeMuxFailed   = 27
+	kExitCodeMuxPersist  = 28
 
 	kExitCodeToolsError  = 101
 	kExitCodeTrzPreError = 102
@@ -82,15 +86,17 @@ const (
 	kExitCodeMasterExit  = 209
 )
 
+var debugLogPath string
 var debugLogFile *os.File
 var debugLogFileName string
 var maxHostNameLength int
 var debugStderrWriter *os.File
 var debugWriteMutex sync.Mutex
+var debugFileAttempted atomic.Bool
 
 var tmuxDebugPaneID string
 var tmuxDebugPaneInited atomic.Bool
-var tmuxDebugPaneWriter io.WriteCloser
+var tmuxDebugPaneWriter atomic.Pointer[os.File]
 
 var debugCleanuped atomic.Bool
 var debugCleanupMu sync.Mutex
@@ -108,10 +114,23 @@ func initDebugLogFile() bool {
 		return true
 	}
 
+	if !debugFileAttempted.CompareAndSwap(false, true) {
+		debugWriteMutex.Unlock()
+		return false
+	}
+
 	var err error
-	debugLogFile, err = os.CreateTemp("", "tssh_debug_*.log")
-	if debugLogFile != nil {
-		debugLogFileName = debugLogFile.Name()
+	if debugLogPath != "" {
+		path := strings.ReplaceAll(debugLogPath, "{pid}", strconv.Itoa(os.Getpid()))
+		debugLogFile, err = os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		if err == nil {
+			debugLogFileName = path
+		}
+	} else {
+		debugLogFile, err = os.CreateTemp("", "tssh_debug_*.log")
+		if debugLogFile != nil {
+			debugLogFileName = debugLogFile.Name()
+		}
 	}
 
 	debugWriteMutex.Unlock()
@@ -119,6 +138,8 @@ func initDebugLogFile() bool {
 	if err != nil {
 		debug("create debug log file failed: %v", err)
 		return false
+	} else if debugLogPath == "" {
+		fmt.Fprintf(os.Stderr, "\r\033[0;36mdebug:\033[0m debug logs are written to \x1b[0;35m%s\x1b[0m\033[K\r\n", debugLogFileName)
 	}
 
 	addOnExitFunc(cleanupDebugResources)
@@ -142,6 +163,8 @@ func writeDebugLog(msec int64, host, log string) {
 		return
 	}
 
+	initDebugLogFile()
+
 	line := fmt.Sprintf("%s | %-*s | %s\n", time.UnixMilli(msec).Format("15:04:05.000"), maxHostNameLength, host, log)
 
 	ok, err := func() (bool, error) {
@@ -157,22 +180,26 @@ func writeDebugLog(msec int64, host, log string) {
 	}()
 
 	if err != nil {
-		debug("%v", err)
+		writeDebugMsg(err.Error())
 	}
 	if !ok {
-		debug("%s", line[:len(line)-1])
+		writeDebugMsg(line[:len(line)-1])
 	}
 }
 
 func initTmuxDebugPane() {
 	if os.Getenv("TMUX") == "" {
-		if runtime.GOOS != "windows" {
-			_, _ = os.Stderr.WriteString("\r\033[42;30mFor better debugging: run `tmux` first, then `tssh --debug`.\033[0m\033[K\r\n")
-		}
 		return
 	}
 
 	if !initDebugLogFile() {
+		return
+	}
+
+	debugCleanupMu.Lock()
+	defer debugCleanupMu.Unlock()
+
+	if debugCleanuped.Load() {
 		return
 	}
 
@@ -184,17 +211,21 @@ func initTmuxDebugPane() {
 	}
 
 	tokens := strings.Split(strings.TrimSpace(string(out)), "|")
-	if len(tokens) != 2 {
+	if len(tokens) != 2 || tokens[0] == "" || tokens[1] == "" {
 		debug("tmux split pane result is not as expected: %v", tokens)
 		return
 	}
 
-	var tty string
-	tmuxDebugPaneID, tty = tokens[0], tokens[1]
-	tmuxDebugPaneWriter, err = os.OpenFile(tty, os.O_WRONLY, 0)
+	tty := tokens[1]
+	tmuxDebugPaneID = tokens[0]
+	writer, err := os.OpenFile(tty, os.O_WRONLY, 0)
 	if err != nil {
 		debug("open tmux tty [%s] failed: %v", tty, err)
 		return
+	}
+
+	if !tmuxDebugPaneWriter.CompareAndSwap(nil, writer) {
+		_ = writer.Close()
 	}
 }
 
@@ -207,6 +238,11 @@ func cleanupDebugResources() {
 
 	debugCleanupWG.Add(1)
 	defer debugCleanupWG.Done()
+
+	if debugLogPath != "" && tmuxDebugPaneID == "" {
+		closeDebugLogFile()
+		return
+	}
 
 	// It’s possible that only the first hop has debug enabled while the following hops don’t.
 	// Setting debug to true here ensures that data read by the stdin forwarding goroutine can be forwarded to this channel.
@@ -296,19 +332,19 @@ func cleanupDebugResources() {
 		}
 	}
 
+	debugWriteMutex.Lock()
+	if writer := tmuxDebugPaneWriter.Swap(nil); writer != nil {
+		_ = writer.Close()
+	}
+	debugWriteMutex.Unlock()
+
 	if tmuxDebugPaneID != "" && confirm("Do you want to close the debug pane?", true) {
-		debugWriteMutex.Lock()
-		if tmuxDebugPaneWriter != nil {
-			_ = tmuxDebugPaneWriter.Close()
-			tmuxDebugPaneWriter = nil
-		}
-		debugWriteMutex.Unlock()
 		_ = exec.Command("tmux", "kill-pane", "-t", tmuxDebugPaneID).Run()
 	}
 
 	closeDebugLogFile()
 
-	if debugLogFileName != "" {
+	if debugLogPath == "" && debugLogFileName != "" {
 		var deleteLogFile bool
 		if stat, err := os.Stat(debugLogFileName); err == nil {
 			if stat.Size() == 0 {
@@ -332,6 +368,32 @@ func debug(format string, a ...any) {
 	}
 
 	msg := fmt.Sprintf(format, a...)
+
+	if (debugLogPath != "" || sshLoginSuccess.Load()) && initDebugLogFile() {
+		line := fmt.Sprintf("%s | %s\n", time.Now().Format("15:04:05.000"), msg)
+
+		var err error
+		var written bool
+		debugWriteMutex.Lock()
+		if debugLogFile != nil {
+			if _, err = debugLogFile.WriteString(line); err == nil {
+				written = true
+			}
+		}
+		debugWriteMutex.Unlock()
+
+		if written {
+			return
+		}
+		if err != nil {
+			writeDebugMsg(fmt.Sprintf("write debug log to [%s] failed: %v", debugLogFileName, err))
+		}
+	}
+
+	writeDebugMsg(msg)
+}
+
+func writeDebugMsg(msg string) {
 	buf := fmt.Appendf(nil, "\r\033[0;36mdebug:\033[0m %s\033[K\r\n", msg)
 
 	if isRunningTmuxIntegration() {
@@ -347,24 +409,30 @@ func debug(format string, a ...any) {
 
 	debugWriteMutex.Lock()
 	defer debugWriteMutex.Unlock()
-	if tmuxDebugPaneWriter != nil {
-		_, _ = tmuxDebugPaneWriter.Write(buf)
-	} else {
-		if debugStderrWriter == nil {
-			var err error
-			debugStderrWriter, _, err = getStderrOutput()
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "\r\033[0;36mdebug:\033[0m get stderr output failed: %v\033[K\r\n", err)
-				debugStderrWriter = os.Stderr
-			}
+	if writer := tmuxDebugPaneWriter.Load(); writer != nil {
+		if n, err := writer.Write(buf); err == nil && n == len(buf) {
+			return
 		}
-		_, _ = debugStderrWriter.Write(buf)
 	}
+
+	if debugStderrWriter == nil {
+		var err error
+		debugStderrWriter, _, err = getStderrOutput()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "\r\033[0;36mdebug:\033[0m get stderr output failed: %v\033[K\r\n", err)
+			debugStderrWriter = os.Stderr
+		}
+	}
+	_, _ = debugStderrWriter.Write(buf)
 }
 
 func warning(format string, a ...any) {
 	if !enableWarningLogging {
 		return
+	}
+
+	if enableDebugLogging {
+		debug("warning: "+format, a...)
 	}
 
 	msg := "Warning: " + fmt.Sprintf(format, a...)
@@ -373,10 +441,6 @@ func warning(format string, a ...any) {
 	if terminalWidth <= 0 {
 		fmt.Fprintf(os.Stderr, "\r\033[0;33m%s\033[0m\033[K\r\n", msg)
 		return
-	}
-
-	if enableDebugLogging {
-		debug("warning: "+format, a...)
 	}
 
 	var paneId string
@@ -621,6 +685,39 @@ func findOpenSSH() (string, int, int, error) {
 	return "", 0, 0, errors.New("no usable ssh found in PATH")
 }
 
+// execOpenSSH delegates the current command (with destination resolved) to the OpenSSH client.
+func execOpenSSH(args *sshArgs, action string) int {
+	cmdArgs, err := replaceOrAppendDest(os.Args[1:], args.cmdLineDest, args.Destination, nil)
+	if err != nil {
+		warning("replace or append destination failed: %v", err)
+		return kExitCodeToolsError
+	}
+
+	sshPath, _, _, err := getOpenSSH()
+	if err != nil {
+		warning("can't find openssh program: %v", err)
+		return kExitCodeToolsError
+	}
+
+	cmd := exec.Command(sshPath, cmdArgs...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+
+	if enableDebugLogging {
+		debug("%s: %s %s", action, sshPath, strings.Join(cmdArgs, " "))
+	}
+
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return exitErr.ExitCode()
+		}
+		warning("%s: %v failed: %v", action, cmdArgs, err)
+		return kExitCodeToolsError
+	}
+
+	return 0
+}
+
 func lookupHostWithTimeout(host string, timeout time.Duration) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -708,4 +805,40 @@ func newFileUnlinker(path string, closer io.Closer) func() (bool, error) {
 
 func ptr[T any](v T) *T {
 	return &v
+}
+
+func getTerminalSize() (width, height int, err error) {
+	var lastErr error
+
+	for _, file := range []*os.File{os.Stdout, os.Stderr, os.Stdin} {
+		if !isTerminalFd(file.Fd()) {
+			continue
+		}
+
+		width, height, err = term.GetSize(int(file.Fd()))
+		if err == nil && width > 0 && height > 0 {
+			return width, height, nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+	}
+
+	// Try platform-specific fallbacks after all standard handles fail.
+	width, height, err = getTerminalSizeFallback()
+	if err == nil && width > 0 && height > 0 {
+		return width, height, nil
+	}
+	if lastErr != nil {
+		return 0, 0, lastErr
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	return 0, 0, errors.New("no terminal screen buffer available")
+}
+
+func isLiteralIP(host string) bool {
+	_, err := netip.ParseAddr(host)
+	return err == nil
 }

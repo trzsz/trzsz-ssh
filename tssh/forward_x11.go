@@ -70,27 +70,46 @@ func isX11ForwardEnabled(args *sshArgs) bool {
 }
 
 func sshX11Forward(sshConn *sshConnection) {
-	args := sshConn.param.args
-	if !isX11ForwardEnabled(args) {
+	param := sshConn.param
+	if !isX11ForwardEnabled(param.args) {
 		return
 	}
 
-	if sshConn.param.controlClient {
-		warning("X11 forwarding is not supported when logging in via a control socket")
+	// OpenSSH cannot route server-opened X11 channels to a mux proxy session.
+	// A passenger with wantX11 would have its own DISPLAY value, but even if
+	// we obtain it, setting it on the proxy session requires an environment
+	// request that sshd may reject unless DISPLAY is allowed by AcceptEnv.
+	if param.controlClient && !param.tsshMaster {
+		warning("X11 forwarding is not supported through an OpenSSH control master in proxy mode; use a tssh control master instead")
 		return
 	}
 
-	if err := requestX11Forward(sshConn.param, sshConn.client, sshConn.session); err != nil {
+	var err error
+	if param.controlClient && param.tsshMaster {
+		// A tssh control master handles X11 channels itself, so the client
+		// only needs to send an X11 forwarding request for its session.
+		ok, reqErr := sshConn.session.SendRequest(kX11RequestName, true, nil)
+		if reqErr != nil {
+			err = reqErr
+		} else if !ok {
+			err = errX11ForwardDenied
+		}
+	} else {
+		// For a direct SSH connection, set up X11 forwarding for the session.
+		err = requestX11Forward(param, sshConn.client, sshConn.session)
+	}
+
+	if err != nil {
 		if errors.Is(err, errX11ForwardDenied) {
 			warning("The X11 forwarding request was denied. Check [X11Forwarding, X11DisplayOffset, DisableForwarding] in [/etc/ssh/sshd_config] on the server.")
 		} else {
-			warning("%v", err)
+			warning("request X11 forwarding failed: %v", err)
 		}
 		return
 	}
 
-	if !sshConn.param.udpTransport {
-		debug("request ssh X11 forwarding success")
+	if !param.udpTransport {
+		debug("request X11 forwarding success")
 	}
 }
 
@@ -110,7 +129,7 @@ func requestX11Forward(param *sshParam, client SshClient, session SshSession) er
 	}
 	ok, err := session.SendRequest(kX11RequestName, true, ssh.Marshal(payload))
 	if err != nil {
-		return fmt.Errorf("X11 forwarding request failed: %v", err)
+		return err
 	}
 	if !ok {
 		return errX11ForwardDenied
@@ -275,7 +294,7 @@ func serveX11(display, hostname string, displayNumber uint32, channel ssh.Channe
 	if strings.HasPrefix(display, "/") {
 		conn, err = net.DialTimeout("unix", display, time.Second)
 	} else if hostname != "" {
-		conn, err = net.DialTimeout("tcp", joinHostPort(hostname, strconv.Itoa(6000+int(displayNumber))), time.Second)
+		conn, err = net.DialTimeout("tcp", joinHostPort(hostname, 6000+int(displayNumber)), time.Second)
 	} else {
 		conn, err = net.DialTimeout("unix", fmt.Sprintf("/tmp/.X11-unix/X%d", displayNumber), time.Second)
 	}

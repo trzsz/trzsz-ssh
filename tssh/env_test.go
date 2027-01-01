@@ -32,9 +32,7 @@ import (
 
 func TestSendEnvRulesMatch(t *testing.T) {
 	assert := assert.New(t)
-	oriUserConfig := userConfig
-	userConfig = &tsshConfig{}
-	defer func() { userConfig = oriUserConfig }()
+	defer setUserConfigForTest(&tsshConfig{})()
 
 	args := &sshArgs{Destination: "myhost"}
 	args.Option.options = map[string][]string{"sendenv": {"LC_* -LC_ALL LANG"}}

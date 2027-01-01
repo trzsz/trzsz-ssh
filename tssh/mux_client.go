@@ -27,62 +27,90 @@ SOFTWARE.
 package tssh
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
-// Client side of the mux passenger mode: the client passes its stdin, stdout and
-// stderr to the master over the control socket and the master runs the session on them.
-
 // muxClient is a connection to a control master speaking the mux protocol.
 type muxClient struct {
-	conn       *net.UnixConn
-	tsshMaster bool // the master advertised the tssh hello extension
-	nextRid    uint32
+	conn    *net.UnixConn
+	closed  atomic.Bool
+	nextRid atomic.Uint32
+
+	// tsshMaster indicates whether the control master advertised the tssh hello extension.
+	tsshMaster bool
+
+	// udpTransport indicates whether the tssh control master uses UDP for its upstream connection.
+	udpTransport bool
+
+	// masterPID is the process ID reported by the control master via ALIVE_CHECK.
+	masterPID uint32
 }
 
-// dialMuxMaster connects to the control socket and performs the hello exchange.
+// dialMuxMaster connects to the control socket and completes the mux hello exchange.
 func dialMuxMaster(socket string, timeout time.Duration) (*muxClient, error) {
 	conn, err := net.DialTimeout("unix", socket, timeout)
 	if err != nil {
 		return nil, err
 	}
+
 	unixConn, ok := conn.(*net.UnixConn)
 	if !ok {
 		_ = conn.Close()
 		return nil, errors.New("control socket is not a unix socket")
 	}
+
 	c := &muxClient{conn: unixConn}
 	_ = conn.SetDeadline(time.Now().Add(kMuxHandshakeTimeout))
 	if err := c.hello(); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
+
+	c.masterPID, err = c.aliveCheck()
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("control master alive check failed: %v", err)
+	}
+
 	_ = conn.SetDeadline(time.Time{})
 	return c, nil
 }
 
-func (c *muxClient) close() {
+func (c *muxClient) Close() {
+	if !c.closed.CompareAndSwap(false, true) {
+		return
+	}
 	_ = c.conn.Close()
 }
 
 func (c *muxClient) rid() uint32 {
-	c.nextRid++
-	return c.nextRid
+	return c.nextRid.Add(1)
 }
 
-// hello exchanges the protocol version and records whether the master is a tssh master.
+// hello exchanges mux hello messages and records the tssh metadata advertised
+// by the control master.
 func (c *muxClient) hello() error {
-	if err := muxWriteMessage(c.conn, kMuxMsgHello, kMuxProtocolVersion); err != nil {
+	clientInfo := &muxTsshInfo{Version: kMuxTsshProtocolVersion}
+	infoJson, err := json.Marshal(clientInfo)
+	if err != nil {
+		return fmt.Errorf("marshal tssh info [%#v] failed: %v", clientInfo, err)
+	}
+
+	if err := muxWriteMessage(c.conn, kMuxMsgHello, kMuxProtocolVersion, kMuxHelloExtTssh, string(infoJson)); err != nil {
 		return fmt.Errorf("write mux hello failed: %v", err)
 	}
+
 	msgType, body, err := muxReadMessage(c.conn)
 	if err != nil {
 		return fmt.Errorf("read mux hello failed: %v", err)
@@ -97,18 +125,47 @@ func (c *muxClient) hello() error {
 	if version != kMuxProtocolVersion {
 		return fmt.Errorf("unsupported mux protocol version %d", version)
 	}
+
+	var tsshInfoSeen bool
 	for len(body) > 0 {
 		name, ok := muxReadString(&body)
 		if !ok {
-			break
+			return errors.New("invalid mux hello extension name")
 		}
-		if _, ok := muxReadString(&body); !ok {
-			break
+		value, ok := muxReadString(&body)
+		if !ok {
+			return errors.New("invalid mux hello extension value")
 		}
-		if name == kMuxHelloExtTssh {
-			c.tsshMaster = true
+
+		if name != kMuxHelloExtTssh {
+			continue
 		}
+
+		if tsshInfoSeen {
+			return errors.New("duplicate tssh mux hello extension")
+		}
+		tsshInfoSeen = true
+
+		var serverInfo muxTsshInfo
+		if err := json.Unmarshal([]byte(value), &serverInfo); err != nil {
+			return fmt.Errorf("unmarshal tssh info [%s] failed: %v", value, err)
+		}
+		if serverInfo.Version == 0 {
+			return errors.New("tssh mux hello extension missing version")
+		}
+
+		switch serverInfo.Transport {
+		case kMuxTsshTransportTCP:
+			c.udpTransport = false
+		case kMuxTsshTransportUDP:
+			c.udpTransport = true
+		default:
+			return fmt.Errorf("unknown tssh transport %q", serverInfo.Transport)
+		}
+
+		c.tsshMaster = true
 	}
+
 	return nil
 }
 
@@ -138,49 +195,60 @@ func (c *muxClient) readReply(rid uint32) (uint32, []byte, error) {
 func muxReplyError(replyType uint32, body []byte) error {
 	switch replyType {
 	case kMuxSFailure, kMuxSPermissionDenied:
-		reason, _ := muxReadString(&body)
+		reason, ok := muxReadString(&body)
+		if !ok || reason == "" {
+			return errors.New("invalid mux failure response: missing reason")
+		}
 		return errors.New(reason)
 	default:
 		return fmt.Errorf("unexpected mux reply 0x%08x", replyType)
 	}
 }
 
-// aliveCheck returns the pid of the master process.
+// aliveCheck returns the PID of the control master process.
 func (c *muxClient) aliveCheck() (uint32, error) {
 	replyType, body, err := c.request(kMuxCAliveCheck)
 	if err != nil {
 		return 0, err
 	}
+
 	if replyType != kMuxSAlive {
 		return 0, muxReplyError(replyType, body)
 	}
-	pid, _ := muxReadUint32(&body)
+
+	pid, ok := muxReadUint32(&body)
+	if !ok {
+		return 0, errors.New("invalid alive check response: missing master PID")
+	}
+
 	return pid, nil
 }
 
-// openForward asks the master to open a forwarding (MUX_C_OPEN_FWD). For a remote
+// openForward asks the control master to open a forwarding (MUX_C_OPEN_FWD). For a remote
 // forwarding with port 0 it returns the port allocated by the server.
 func (c *muxClient) openForward(req *muxForwardRequest) (uint32, error) {
-	replyType, body, err := c.request(kMuxCOpenFwd,
-		req.ftype, req.listenHost, req.listenPort, req.connectHost, req.connectPort)
+	replyType, body, err := c.request(kMuxCOpenFwd, req.ftype, req.listenHost, req.listenPort, req.connectHost, req.connectPort)
 	if err != nil {
 		return 0, err
 	}
+
 	switch replyType {
 	case kMuxSOk:
 		return req.listenPort, nil
 	case kMuxSRemotePort:
-		port, _ := muxReadUint32(&body)
+		port, ok := muxReadUint32(&body)
+		if !ok {
+			return 0, errors.New("invalid remote port response: missing port")
+		}
 		return port, nil
 	default:
 		return 0, muxReplyError(replyType, body)
 	}
 }
 
-// closeForward asks the master to close a forwarding (MUX_C_CLOSE_FWD).
+// closeForward asks the control master to close a forwarding (MUX_C_CLOSE_FWD).
 func (c *muxClient) closeForward(req *muxForwardRequest) error {
-	replyType, body, err := c.request(kMuxCCloseFwd,
-		req.ftype, req.listenHost, req.listenPort, req.connectHost, req.connectPort)
+	replyType, body, err := c.request(kMuxCCloseFwd, req.ftype, req.listenHost, req.listenPort, req.connectHost, req.connectPort)
 	if err != nil {
 		return err
 	}
@@ -198,7 +266,7 @@ func muxBool(b bool) uint32 {
 	return 0
 }
 
-// newSession asks the master to run a session on the given files and returns the session id.
+// newSession asks the control master to run a session on the given files and returns the session ID.
 func (c *muxClient) newSession(req *muxNewSessionRequest, stdin, stdout, stderr *os.File) (uint32, error) {
 	rid := c.rid()
 	fields := []any{rid, "", muxBool(req.wantTTY), muxBool(req.wantX11), muxBool(req.wantAgent), muxBool(req.subsystem),
@@ -206,6 +274,15 @@ func (c *muxClient) newSession(req *muxNewSessionRequest, stdin, stdout, stderr 
 	for _, env := range req.envs {
 		fields = append(fields, env)
 	}
+
+	if req.trzszOpts != nil {
+		data, err := json.Marshal(req.trzszOpts)
+		if err != nil {
+			return 0, fmt.Errorf("marshal trzsz options failed: %v", err)
+		}
+		fields = append(fields, kMuxTrzszOptionsEnvPrefix+string(data))
+	}
+
 	if err := muxWriteMessage(c.conn, kMuxCNewSession, fields...); err != nil {
 		return 0, fmt.Errorf("write session request failed: %v", err)
 	}
@@ -214,10 +291,11 @@ func (c *muxClient) newSession(req *muxNewSessionRequest, stdin, stdout, stderr 
 			return 0, err
 		}
 	}
+
 	return c.readSessionOpened(rid)
 }
 
-// stdioForward asks the master to connect host:port and pump it to the given files (`ssh -W`).
+// stdioForward asks the control master to connect host:port and pump it to the given files (`ssh -W`).
 func (c *muxClient) stdioForward(host string, port uint32, stdin, stdout *os.File) (uint32, error) {
 	rid := c.rid()
 	if err := muxWriteMessage(c.conn, kMuxCNewStdioFwd, rid, "", host, port); err != nil {
@@ -240,182 +318,94 @@ func (c *muxClient) readSessionOpened(rid uint32) (uint32, error) {
 	if replyType != kMuxSSessionOpened {
 		return 0, muxReplyError(replyType, body)
 	}
-	sessionID, _ := muxReadUint32(&body)
+
+	sessionID, ok := muxReadUint32(&body)
+	if !ok {
+		return 0, errors.New("invalid session opened response: missing session ID")
+	}
 	return sessionID, nil
 }
 
-// waitExit waits for the session to end and returns its exit status. onTtyFail is called
-// if the master could not allocate a pty. A connection closed without an exit message
-// yields 255, like OpenSSH.
+// waitExit waits for the session to end and returns its exit status.
+// onTtyFail is called if the remote pty allocation fails.
+// A connection closed without an exit message yields 255, like OpenSSH.
 func (c *muxClient) waitExit(sessionID uint32, onTtyFail func()) int {
 	for {
 		msgType, body, err := muxReadMessage(c.conn)
 		if err != nil {
 			return 255
 		}
+
 		id, ok := muxReadUint32(&body)
 		if !ok || id != sessionID {
 			continue
 		}
+
 		switch msgType {
 		case kMuxSTtyAllocFail:
 			if onTtyFail != nil {
 				onTtyFail()
 			}
 		case kMuxSExitMessage:
-			code, _ := muxReadUint32(&body)
+			code, ok := muxReadUint32(&body)
+			if !ok {
+				debug("invalid mux exit message")
+				return 255
+			}
 			return int(code)
 		}
 	}
 }
 
-// muxForwardRequestFromCfg converts tssh forwarding configs to the mux wire representation.
-func muxForwardRequestFromCfg(ftype uint32, bind *bindCfg, f *forwardCfg) *muxForwardRequest {
-	req := &muxForwardRequest{ftype: ftype}
-	if bind.addr != nil {
-		req.listenHost = *bind.addr
+// muxPassengerEligible reports whether this login can use passenger mode with
+// the existing control master. The control master opens the session over its
+// existing connection, while this process waits for the session to finish.
+func muxPassengerEligible(param *sshParam, tsshMaster, udpTransport bool) bool {
+	if param.asProxy {
+		debug("passenger mode disabled: this hop is acting as a jump host")
+		return false
 	}
-	if bind.port == -1 {
-		req.listenPort = kMuxFwdUnixPort
-	} else {
-		req.listenPort = uint32(bind.port)
+
+	args := param.args
+	if !args.allowPassenger {
+		debug("passenger mode disabled: SshLogin API exposes the SSH client to the caller")
+		return false
 	}
-	if f != nil {
-		req.connectHost = f.destHost
-		if f.destPort == -1 {
-			req.connectPort = kMuxFwdUnixPort
-		} else {
-			req.connectPort = uint32(f.destPort)
+
+	if param.udpMode != kUdpModeNo {
+		if param.attachMode {
+			debug("passenger mode disabled: UDP session attachment requires its own tsshd session")
+			return false
 		}
-	}
-	return req
-}
-
-// muxForwardRequestFromForward converts a local or remote forwarding config to the mux wire representation.
-func muxForwardRequestFromForward(ftype uint32, f *forwardCfg) *muxForwardRequest {
-	return muxForwardRequestFromCfg(ftype, &bindCfg{addr: f.bindAddr, port: f.bindPort}, f)
-}
-
-// muxForwardRequests converts the -D / -L / -R forwardings of the command line, and of the config
-// unless cmdLineOnly is set, to mux forwarding requests (see collectForwardCfgs).
-func muxForwardRequests(param *sshParam, cmdLineOnly bool) []*muxForwardRequest {
-	dynamic, local, remote := collectForwardCfgs(param, cmdLineOnly)
-	var requests []*muxForwardRequest
-	for _, b := range dynamic {
-		requests = append(requests, muxForwardRequestFromCfg(kMuxFwdDynamic, b, nil))
-	}
-	for _, f := range local {
-		requests = append(requests, muxForwardRequestFromForward(kMuxFwdLocal, f))
-	}
-	for _, f := range remote {
-		requests = append(requests, muxForwardRequestFromForward(kMuxFwdRemote, f))
-	}
-	return requests
-}
-
-// muxForwardCommand implements `tssh -O forward` and `tssh -O cancel`: it opens or closes the
-// -L / -R / -D forwardings given on the command line in the running master.
-func muxForwardCommand(socket string, param *sshParam, cancel bool) int {
-	requests := muxForwardRequests(param, true)
-	if len(requests) == 0 {
-		fmt.Fprintf(os.Stderr, "No forwarding specified, use -L, -R or -D\r\n")
-		return kExitCodeToolsError
-	}
-
-	client, err := dialMuxMaster(socket, time.Second)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Control socket connect(%s): %v\r\n", socket, err)
-		return kExitCodeToolsError
-	}
-	defer client.close()
-
-	code := 0
-	for _, req := range requests {
-		if cancel {
-			err = client.closeForward(req)
-		} else {
-			var port uint32
-			port, err = client.openForward(req)
-			if err == nil && req.ftype == kMuxFwdRemote && req.listenPort == 0 {
-				fmt.Fprintf(os.Stderr, "Allocated port %d for remote forward\r\n", port)
-			}
+		if !tsshMaster {
+			debug("passenger mode disabled: UDP mode requires a tssh control master")
+			return false
 		}
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Control request failed: %v\r\n", err)
-			code = kExitCodeToolsError
-		}
-	}
-	return code
-}
-
-// muxPassengerEligible reports whether this login can run as a passenger of a tssh master.
-// Logins that need their own ssh channels or the session output in this process use proxy mode.
-func muxPassengerEligible(args *sshArgs) bool {
-	if getExpectCount(args, "") > 0 {
-		return false
-	}
-	if isX11ForwardEnabled(args) {
-		return false
-	}
-	if isAgentForwardEnabled(args) {
-		return false
-	}
-	if len(args.UploadFile.values) > 0 || args.Attach || strings.EqualFold(getExOptionConfig(args, "UdpSessionAttach"), "yes") {
-		return false
-	}
-	if strings.EqualFold(getExOptionConfig(args, "EnableWaypipe"), "yes") || isRunningTmuxIntegration() {
-		return false
-	}
-	for _, f := range args.LocalForward.cfgs {
-		if f.udp {
+		if !udpTransport {
+			debug("passenger mode disabled: UDP mode is not enabled on the tssh control master")
 			return false
 		}
 	}
-	for _, f := range args.RemoteForward.cfgs {
-		if f.udp {
-			return false
-		}
-	}
-	if len(getAllExOptionConfig(args, "UdpLocalForward", true)) > 0 || len(getAllExOptionConfig(args, "UdpRemoteForward", true)) > 0 {
+
+	if len(args.UploadFile.values) > 0 {
+		debug("passenger mode disabled: file upload runs in a short-lived session")
 		return false
 	}
+
+	// Keep these checks in sync with execRemoteTools. These operations require multiple sessions.
+	if args.InstallTrzsz {
+		debug("passenger mode disabled: installing trzsz requires multiple sessions")
+		return false
+	}
+	if args.InstallTsshd {
+		debug("passenger mode disabled: installing tsshd requires multiple sessions")
+		return false
+	}
+
 	return true
 }
 
-// muxOpenSSHPassengerEligible reports whether this login can hand its terminal to an OpenSSH master.
-// UDP mode needs proxy mode to start tsshd, which OpenSSH knows nothing about. With trzsz enabled
-// it needs proxy mode too: an OpenSSH master runs the session on the terminal itself, so tssh
-// could not filter it.
-func muxOpenSSHPassengerEligible(param *sshParam) bool {
-	if param.udpMode != kUdpModeNo {
-		return false
-	}
-	return !getTrzszSettings(param.args).enabled()
-}
-
-// muxPassengerEscapeChar returns the escape char the master handles on the terminal, or none.
-func muxPassengerEscapeChar(args *sshArgs) uint32 {
-	escapeChar, escapeTime := getEscapeConfig(args)
-	if escapeTime <= 0 {
-		return kMuxEscapeCharNone
-	}
-	return uint32(escapeChar)
-}
-
-// muxPassengerForwards sends the -L / -R / -D forwardings of the command line and the config to the master.
-func muxPassengerForwards(mc *muxClient, param *sshParam) {
-	args := param.args
-	if strings.EqualFold(getOptionConfig(args, "ClearAllForwardings"), "yes") {
-		return
-	}
-	for _, req := range muxForwardRequests(param, false) {
-		if _, err := mc.openForward(req); err != nil {
-			warning("forwarding [%s:%d -> %s:%d] failed: %v", req.listenHost, req.listenPort, req.connectHost, req.connectPort, err)
-		}
-	}
-}
-
-// passengerEnvs returns the SendEnv and SetEnv variables as NAME=VALUE strings for the master.
+// passengerEnvs returns the SendEnv and SetEnv variables as NAME=VALUE strings for the control master.
 func passengerEnvs(args *sshArgs) ([]string, string, error) {
 	sendEnvs, err := getSendEnvs(args)
 	if err != nil {
@@ -425,6 +415,7 @@ func passengerEnvs(args *sshArgs) ([]string, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+
 	var envs []string
 	term := ""
 	for _, env := range append(sendEnvs, setEnvs...) {
@@ -444,8 +435,8 @@ func passengerEnvs(args *sshArgs) ([]string, string, error) {
 	return envs, term, nil
 }
 
-// waitMuxMasterClosed blocks until the master closes the control connection or a termination signal arrives.
-func waitMuxMasterClosed(mc *muxClient) {
+// waitMuxMasterClosed blocks until the control master closes the connection or a termination signal arrives.
+func waitMuxMasterClosed(mc *muxClient) int {
 	closed := make(chan struct{})
 	go func() {
 		buf := make([]byte, 64)
@@ -456,143 +447,327 @@ func waitMuxMasterClosed(mc *muxClient) {
 		}
 		close(closed)
 	}()
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigCh)
 	select {
 	case <-closed:
+		return 0
 	case <-sigCh:
+		return kExitCodeSignalKill
 	}
 }
 
-// runAsMuxPassenger attaches to a running control master as a passenger: the master runs the
-// session on this process's terminal. Returns false if there is no usable master or the login
-// needs proxy mode (see muxPassengerEligible and muxOpenSSHPassengerEligible).
-func runAsMuxPassenger(param *sshParam) (int, bool) {
-	args := param.args
-	ctrlPath := resolveControlPath(param)
-	if ctrlPath == "" {
-		return 0, false
-	}
-	if master, _ := getControlMasterMode(args); master && !param.muxPersisted {
-		return 0, false
-	}
-	if !muxPassengerEligible(args) {
-		debug("control master: features require proxy mode, not attaching as passenger")
-		return 0, false
+// runAsMuxPassenger attempts to take over the login using the mux connection.
+// It sets param.muxHandled when passenger mode takes responsibility for the
+// login, even if opening or running the session fails.
+func runAsMuxPassenger(mc *muxClient, param *sshParam) {
+	defer mc.Close()
+
+	if !muxPassengerEligible(param, mc.tsshMaster, mc.udpTransport) {
+		return
 	}
 
-	socket, err := resolveControlSocket(param, ctrlPath)
-	if err != nil {
-		return 0, false
-	}
-	if !isFileExist(socket) {
-		return 0, false
-	}
+	param.muxHandled = true
+	sshLoginSuccess.Store(true)
 
-	mc, err := dialMuxMaster(socket, time.Second)
-	if err != nil {
-		debug("control master: dial [%s] failed: %v", socket, err)
-		return 0, false
-	}
-	if !mc.tsshMaster && !muxOpenSSHPassengerEligible(param) {
-		debug("control master: [%s] is an OpenSSH master, using proxy mode", socket)
-		mc.close()
-		return 0, false
-	}
-	pid, err := mc.aliveCheck()
-	if err != nil {
-		mc.close()
-		warning("control master alive check failed: %v", err)
-		return 0, false
-	}
-	defer mc.close()
-	debug("login to [%s] as passenger of the control master [%s] (pid %d)", args.Destination, socket, pid)
+	param.tsshMaster, param.udpTransport = mc.tsshMaster, mc.udpTransport
+	debugControlMasterLogin(param, true, mc.masterPID)
 
-	cmd, tty, err := parseCmdAndTTY(param)
-	if err != nil {
-		warning("%v", err)
-		return kExitCodeOpenSession, true
-	}
+	// Request the port forwardings.
+	muxPassengerForwards(mc, param)
+
+	// Execute LocalCommand synchronously.
 	execLocalCommand(param)
-	if !param.muxPersisted { // the background master has set up the forwardings already
-		muxPassengerForwards(mc, param)
-	}
 
+	// Handle stdio forwarding (-W).
+	args := param.args
 	if args.StdioForward != "" {
-		host, portStr, err := net.SplitHostPort(args.StdioForward)
-		if err != nil {
-			warning("invalid stdio forwarding address [%s]: %v", args.StdioForward, err)
-			return kExitCodeIoFwFailed, true
-		}
-		port, err := strconv.Atoi(portStr)
-		if err != nil {
-			warning("invalid stdio forwarding port [%s]: %v", portStr, err)
-			return kExitCodeIoFwFailed, true
-		}
-		if _, err := mc.stdioForward(host, uint32(port), os.Stdin, os.Stdout); err != nil {
-			warning("stdio forwarding [%s] failed: %v", args.StdioForward, err)
-			return kExitCodeIoFwFailed, true
-		}
-		waitMuxMasterClosed(mc)
-		return 0, true
+		param.muxExitCode = stdioForwardViaMuxMaster(args, mc)
+		return
 	}
 
+	// Keep the connection alive for forwarding-only mode (-N).
+	// No remote session channel is opened in this mode.
 	if args.NoCommand {
-		waitMuxMasterClosed(mc)
-		return 0, true
+		param.muxExitCode = waitMuxMasterClosed(mc)
+		return
 	}
+
+	// Handle termination signals.
+	stopSignalHandler := startMuxPassengerSignalHandler(mc)
+	defer stopSignalHandler()
+
+	// Prepare the passenger I/O bridge and session features before opening the mux session.
+	sessIO, trzszOpts, err := prepareMuxPassengerSession(mc, param)
+	if err != nil {
+		warning("prepare mux passenger session failed: %v", err)
+		param.muxExitCode = kExitCodeOpenSession
+		return
+	}
+	defer sessIO.Close()
+
+	// Open the requested remote session through the control master.
+	sessionID, err := openMuxPassengerSession(mc, param, sessIO, trzszOpts)
+	if err != nil {
+		warning("open mux passenger session failed: %v", err)
+		param.muxExitCode = kExitCodeOpenSession
+		return
+	}
+
+	// Run after-open callbacks now that the session is ready.
+	sessIO.runAfterOpen()
+
+	// Configure foreground-aware raw-mode handling.
+	fgRawCtrl, err := setupMuxPassengerForegroundRaw(param, sessIO)
+	if err != nil {
+		warning("setup passenger foreground and raw-mode handling failed: %v", err)
+		mc.Close()
+		param.muxExitCode = kExitCodeOpenSession
+		return
+	}
+
+	// Forward local standard I/O through the passenger bridge.
+	ioFwd := forwardPassengerStdio(mc, param, sessIO, fgRawCtrl)
+
+	// Wait for the mux session to exit, restoring the local terminal if pty allocation fails.
+	param.muxExitCode = mc.waitExit(sessionID, func() {
+		if fgRawCtrl != nil {
+			fgRawCtrl.Close()
+		}
+	})
+
+	debug("mux passenger exit with code %d", param.muxExitCode)
+
+	// Wait for pending output to be delivered.
+	ioFwd.waitOutput()
+	debug("mux passenger output wait completed")
+}
+
+// prepareMuxPassengerSession initializes the local I/O pipeline and
+// session features before opening the mux passenger session.
+func prepareMuxPassengerSession(mc *muxClient, param *sshParam) (*sessionIO, *trzszOptions, error) {
+	args := param.args
+	sessIO, err := newPassengerSessionIO(os.Getpid(), param.requestTTY, isTerminal, func() error {
+		return syscall.Kill(int(mc.masterPID), syscall.SIGWINCH)
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Subsystems skip tssh-specific features.
+	if args.Subsystem {
+		return sessIO, nil, nil
+	}
+
+	// Set the local terminal title for an interactive command session.
+	if strings.EqualFold(userConfig.setTerminalTitle, "yes") ||
+		strings.EqualFold(userConfig.setTerminalTitle, "true") {
+		setTerminalTitle(args.Destination)
+	}
+
+	// Remote tools are not supported in passenger mode.
+
+	// Prepare Waypipe before creating the session because it modifies
+	// the remote command and establishes a remote socket forwarding.
+	waypipeForward, err := enableWaypipeViaMuxMaster(mc, param)
+	if err != nil {
+		warning("waypipe may not be working properly: %v", err)
+	}
+	if waypipeForward != nil {
+		sessIO.addCleanup(func() { closeWaypipeForward(param.ctrlSocket, waypipeForward) })
+	}
+
+	// Prepare Expect interactions to run after the mux session is opened.
+	if err := prepareExpectInteractions(param, sessIO); err != nil {
+		sessIO.Close()
+		return nil, nil, fmt.Errorf("initialize passenger expect failed: %v", err)
+	}
+
+	// Prepare trzsz options for this passenger session.
+	opts := getTrzszOptions(param.args, isTerminal && param.requestTTY, false)
+
+	if !mc.tsshMaster {
+		// OpenSSH does not support the tssh session options extension,
+		// so the trzsz filter must run in this passenger process.
+		var err error
+		var client SshClient
+		var initOnce sync.Once
+		dialFn := func(network, addr string, timeout time.Duration) (net.Conn, error) {
+			initOnce.Do(func() {
+				client, err = connectViaControlPath(param)
+				if err == nil {
+					sessIO.addCleanup(func() { _ = client.Close() })
+				}
+			})
+			if err != nil {
+				return nil, err
+			}
+			return client.DialTimeout(network, addr, timeout)
+		}
+
+		if err := setupTrzszFilter(param, sessIO, opts, dialFn); err != nil {
+			sessIO.Close()
+			return nil, nil, fmt.Errorf("initialize passenger trzsz failed: %v", err)
+		}
+	}
+
+	return sessIO, opts, nil
+}
+
+// openMuxPassengerSession opens a session through the control master and passes the prepared I/O descriptors.
+func openMuxPassengerSession(mc *muxClient, param *sshParam, sessIO *sessionIO, trzszOpts *trzszOptions) (uint32, error) {
+	args := param.args
 
 	envs, term, err := passengerEnvs(args)
 	if err != nil {
-		warning("%v", err)
-		return kExitCodeOpenSession, true
+		return 0, fmt.Errorf("prepare passenger environment failed: %v", err)
 	}
-	escapeChar := kMuxEscapeCharNone
-	if tty && isTerminal {
-		escapeChar = muxPassengerEscapeChar(args)
-	}
+
 	req := &muxNewSessionRequest{
-		wantTTY:    tty,
+		wantTTY:    isTerminal && param.requestTTY || param.forceTTY,
+		wantX11:    isX11ForwardEnabled(args),
+		wantAgent:  isAgentForwardEnabled(args),
+		escapeChar: kMuxEscapeCharNone, // The passenger handles the console escape character locally.
 		subsystem:  args.Subsystem,
-		escapeChar: escapeChar,
 		term:       term,
-		command:    cmd,
+		command:    param.remoteCommand,
 		envs:       envs,
 	}
-	sessionID, err := mc.newSession(req, os.Stdin, os.Stdout, os.Stderr)
+
+	if mc.tsshMaster {
+		req.trzszOpts = trzszOpts
+	}
+
+	stdin, stdout, stderr := sessIO.muxFiles()
+	if stdin == nil || stdout == nil || stderr == nil {
+		return 0, errors.New("passenger I/O files are unavailable")
+	}
+
+	sessionID, err := mc.newSession(req, stdin, stdout, stderr)
 	if err != nil {
-		warning("open session via control master failed: %v", err)
-		return kExitCodeOpenSession, true
+		return 0, err
 	}
 
-	var rawState *stdinState
-	if tty && isTerminal {
-		if rawState, err = makeStdinRaw(); err != nil {
-			warning("%v", err)
+	// Switch the bridge pty to raw mode after the control master has captured its terminal modes.
+	if err := sessIO.activatePassengerPTY(); err != nil {
+		return 0, fmt.Errorf("activate passenger pty failed: %v", err)
+	}
+
+	// Close the local descriptor copies after the control master has received them.
+	sessIO.releaseMuxFiles()
+
+	// Register the base terminal resize handler and start watching the local terminal
+	// now that the mux session is open.
+	if isTerminal && param.requestTTY {
+		if width, _, ok := sessIO.terminalSize(); ok {
+			currentTerminalWidth.Store(int32(width))
 		}
-		defer resetStdin(rawState)
+		sessIO.onTerminalResize(func(width, height int) {
+			currentTerminalWidth.Store(int32(width))
+			if err := sessIO.setPassengerTerminalSize(width, height); err != nil {
+				debug("set passenger terminal size failed: %v", err)
+			}
+		}, false) // The initial size is already set in initPassengerPTY; avoid a redundant resize notification.
+
+		onTerminalResize(sessIO.notifyTerminalResize)
 	}
 
-	// the master owns the terminal now: relay window changes to it, exit on termination signals
+	return sessionID, nil
+}
+
+// setupMuxPassengerForegroundRaw configures foreground-aware handling for
+// the passenger's local stdin and enables raw mode when a remote pty is requested.
+func setupMuxPassengerForegroundRaw(param *sshParam, sessIO *sessionIO) (*foregroundRawController, error) {
+	if !isTerminal {
+		return nil, nil
+	}
+
+	fgRawCtrl, err := newForegroundRawController(param.requestTTY)
+	if err != nil {
+		return nil, err
+	}
+
+	if fgRawCtrl == nil {
+		return nil, nil
+	}
+
+	// Restore the local terminal when the session I/O is closed.
+	sessIO.addCleanup(fgRawCtrl.Close)
+
+	if param.requestTTY {
+		fgRawCtrl.setOnForeground(func() {
+			debug("redrawing screen upon returning to foreground")
+			sessIO.redrawScreen()
+		})
+	}
+
+	return fgRawCtrl, nil
+}
+
+// forwardPassengerStdio forwards local standard I/O through the passenger I/O bridge.
+func forwardPassengerStdio(mc *muxClient, param *sshParam, sessIO *sessionIO, fgRawCtrl *foregroundRawController) *stdioForwarder {
+	args := param.args
+
+	escapeChar, escapeTime := getEscapeConfig(param)
+
+	var stdin io.Reader = os.Stdin
+	if args.NoStdin {
+		stdin = nil
+	}
+
+	f := &stdioForwarder{
+		localStdin:  stdin,
+		localStdout: os.Stdout,
+		localStderr: os.Stderr,
+
+		sessIO: sessIO,
+
+		requestTTY: param.requestTTY,
+		fgRawCtrl:  fgRawCtrl,
+
+		escapeChar: escapeChar,
+		escapeTime: escapeTime,
+
+		// Passenger sessions are not attachable, so this console does not offer detaching.
+		allowDetach: false,
+		forceExitFn: func(detach bool, cause string) {
+			warning("Exited due to %s", cause)
+			mc.Close()
+		},
+
+		isClosed: func() bool {
+			return mc.closed.Load()
+		},
+
+		logPrefix: "passenger session",
+	}
+
+	f.forwardStdio()
+
+	return f
+}
+
+// startMuxPassengerSignalHandler closes the mux connection when the passenger
+// receives SIGINT, SIGTERM, or SIGHUP.
+// The returned function stops signal delivery and the handler goroutine.
+func startMuxPassengerSignalHandler(mc *muxClient) func() {
+	done := make(chan struct{})
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGWINCH, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	defer signal.Stop(sigCh)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+
 	go func() {
-		for sig := range sigCh {
-			if sig == syscall.SIGWINCH {
-				_ = syscall.Kill(int(pid), syscall.SIGWINCH)
-				continue
-			}
-			mc.close()
-			return
+		select {
+		case sig := <-sigCh:
+			warning("Exited due to signal [%v] from the operating system", sig)
+			mc.Close()
+		case <-done:
 		}
 	}()
 
-	code := mc.waitExit(sessionID, func() {
-		if rawState != nil {
-			resetStdin(rawState)
-		}
-	})
-	return code, true
+	return func() {
+		signal.Stop(sigCh)
+		close(done)
+	}
 }

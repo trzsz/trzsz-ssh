@@ -51,33 +51,106 @@ type proxyJump struct {
 	name   string
 }
 
+// sshParam contains the resolved SSH connection settings and remote request
+// shared by connection setup, session setup, and mux passenger mode.
 type sshParam struct {
-	args    *sshArgs
-	host    string
-	port    string
-	user    string
-	addr    string
-	proxies []string
-	command string
-	proxy   *proxyJump
+	// args contains the parsed command-line and SSH configuration options.
+	args *sshArgs
+
+	// serverHost is the hostname used for the current SSH connection.
+	serverHost string
+
+	// serverPort is the port used for the current SSH connection.
+	serverPort int
+
+	// loginUser is the SSH account name used for authentication.
+	loginUser string
+
+	// serverAddr is the server address in host:port format.
+	serverAddr string
+
+	// proxyHosts contains the ProxyJump destinations in connection order.
+	proxyHosts []string
+
+	// proxyCommand contains the configured ProxyCommand.
+	proxyCommand string
+
+	// proxyClient is the established upstream proxy-jump connection.
+	proxyClient *proxyJump
+
+	// configUdpMode is the UDP mode selected by this hop's options
+	// and configuration, before applying any required UDP mode.
+	configUdpMode udpModeType
+
+	// udpMode is the effective UDP transport mode used by this SSH hop.
+	// It starts with configUdpMode and may be overridden by the UDP mode
+	// required by the next hop when this hop's configured mode is kUdpModeNo.
 	udpMode udpModeType
-	// asUdpProxy indicates whether this proxy's next hop requires UDP.
-	asUdpProxy bool
-	// controlClient indicates whether the client connects to a local master through ControlPath.
+
+	// attachMode enables UDP session attachment or attachable-session startup.
+	attachMode bool
+
+	// asProxy indicates that this SSH hop provides the transport for the next hop.
+	asProxy bool
+
+	// nextHopUsesUDP indicates whether this proxy's next hop requires UDP.
+	nextHopUsesUDP bool
+
+	// asMuxMaster indicates that the SSH connection established by this
+	// process should host the tssh control master on ctrlSocket.
+	asMuxMaster bool
+
+	// ctrlSocket is the resolved local socket path configured by ControlPath.
+	ctrlSocket string
+
+	// controlClient indicates whether this client connects through a local control master.
 	controlClient bool
-	// udpTransport indicates whether the remote connection uses UDP, either directly or through a UDP master.
+
+	// tsshMaster indicates whether the connected control master is a tssh instance.
+	tsshMaster bool
+
+	// udpTransport indicates whether the current SSH hop uses UDP,
+	// either directly or through a tssh control master.
 	udpTransport bool
-	// muxMasterPath is the control socket to listen on as a native control master.
-	muxMasterPath string
-	// muxPersisted indicates that a background master was just started for ControlPersist.
-	muxPersisted bool
+
+	// muxHandled indicates that multiplexing has handled this login,
+	// so normal session setup must be skipped.
+	muxHandled bool
+
+	// muxExitCode is the exit code to return when muxHandled is true.
+	muxExitCode int
+
+	// remoteCommand contains the remote command or subsystem request.
+	remoteCommand string
+
+	// requestTTY indicates whether the client should request a remote pty.
+	requestTTY bool
+
+	// forceTTY indicates whether to request a remote pty even when stdin is not a terminal.
+	forceTTY bool
 }
 
-func joinHostPort(host, port string) string {
+// needsUDP reports whether this hop needs to establish its own UDP client.
+//
+// It returns false when this hop's effective UDP mode is disabled. It also
+// returns false when this hop reuses an existing tssh control master that
+// already uses UDP and the next hop does not require UDP. In that case, the
+// existing mux client is sufficient for this hop's SSH session, including
+// when this hop is the final destination.
+//
+// In all other UDP-enabled cases, this hop must establish its own UDP client.
+// In particular, a mux client does not expose the control master's underlying
+// UDP client and cannot serve as the UDP proxy for a next hop that requires UDP.
+func (param *sshParam) needsUDP() bool {
+	return param.udpMode != kUdpModeNo &&
+		(!param.controlClient || !param.udpTransport || param.nextHopUsesUDP)
+}
+
+func joinHostPort(host string, port int) string {
 	if !strings.HasPrefix(host, "[") && strings.ContainsRune(host, ':') {
-		return fmt.Sprintf("[%s]:%s", host, port)
+		return fmt.Sprintf("[%s]:%d", host, port)
 	}
-	return fmt.Sprintf("%s:%s", host, port)
+	return fmt.Sprintf("%s:%d", host, port)
 }
 
 func parseDestination(dest string) (user, host, port string) {
@@ -139,7 +212,7 @@ func canonicalizeHost(args *sshArgs, host string) (string, error) {
 }
 
 func getSshParam(args *sshArgs, proxy bool) (*sshParam, error) {
-	param := &sshParam{args: args}
+	param := &sshParam{args: args, asProxy: proxy}
 
 	// login dest
 	destUser, destHost, destPort := parseDestination(args.Destination)
@@ -165,77 +238,93 @@ func getSshParam(args *sshArgs, proxy bool) (*sshParam, error) {
 	}
 
 	// login host
-	param.host = destHost
+	param.serverHost = destHost
 	if hostName := getOptionConfig(args, "HostName"); hostName != "" {
 		expandedHostName, err := expandTokens(hostName, param, "%h")
 		if err != nil {
 			return nil, fmt.Errorf("expand HostName [%s] failed: %v", hostName, err)
 		}
-		param.host = expandedHostName
+		param.serverHost = expandedHostName
 	}
 
 	// login user
 	if args.LoginName != "" {
-		param.user = args.LoginName
+		param.loginUser = args.LoginName
 	} else if destUser != "" {
-		param.user = destUser
+		param.loginUser = destUser
 	} else {
 		userName := getOptionConfig(args, "User")
 		if userName != "" {
-			param.user = userName
+			param.loginUser = userName
 		} else {
 			localUser, err := getLocalUser()
 			if err != nil {
 				return nil, err
 			}
-			param.user = localUser
+			param.loginUser = localUser
 		}
 	}
 
 	// login port
 	if args.Port > 0 {
-		param.port = strconv.Itoa(args.Port)
-	} else if destPort != "" {
-		param.port = destPort
+		param.serverPort = args.Port
 	} else {
-		port := getOptionConfig(args, "Port")
-		if port != "" {
-			param.port = port
+		if destPort == "" {
+			destPort = getOptionConfig(args, "Port")
+		}
+		if destPort == "" {
+			param.serverPort = 22
 		} else {
-			param.port = "22"
+			port, err := strconv.ParseUint(destPort, 10, 16)
+			if err != nil {
+				return nil, fmt.Errorf("port [%s] invalid: %v", destPort, err)
+			}
+			param.serverPort = int(port)
 		}
 	}
 
 	// dns srv
 	if dnsSrvName := getExOptionConfig(args, "DnsSrvName"); dnsSrvName != "" {
-		host, port, err := lookupDnsSrv(dnsSrvName)
+		host, port, err := lookupDnsSrv(args, dnsSrvName)
 		if err != nil {
 			warning("lookup dns srv [%s] failed: %v", dnsSrvName, err)
 		} else {
-			debug("dns srv [%s] resolves to [%s:%s]", dnsSrvName, host, port)
-			param.host = host
-			param.port = port
+			debug("dns srv [%s] resolves to [%s:%d]", dnsSrvName, host, port)
+			param.serverHost = host
+			param.serverPort = port
 		}
 	}
 
 	// login addr
-	param.addr = joinHostPort(param.host, param.port)
+	param.serverAddr = joinHostPort(param.serverHost, param.serverPort)
 
 	// login proxy
 	getProxyParam(param)
 
 	// expand proxy
-	for i := 0; i < len(param.proxies); i++ {
-		proxy := strings.TrimSpace(param.proxies[i])
+	for i := 0; i < len(param.proxyHosts); i++ {
+		proxy := strings.TrimSpace(param.proxyHosts[i])
 		expandedProxy, err := expandTokens(proxy, param, "%hnpr")
 		if err != nil {
 			return nil, fmt.Errorf("expand ProxyJump [%s] failed: %v", proxy, err)
 		}
-		param.proxies[i] = expandedProxy
+		param.proxyHosts[i] = expandedProxy
 	}
 
 	// udp mode
 	param.udpMode = getUdpMode(args)
+	if param.udpMode != kUdpModeNo {
+		param.attachMode = args.Attach || strings.EqualFold(getExOptionConfig(args, "UdpSessionAttach"), "yes")
+	}
+
+	// parse cmd and tty
+	if !param.asProxy {
+		var err error
+		param.remoteCommand, param.requestTTY, param.forceTTY, err = parseCmdAndTTY(param)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	return param, nil
 }
@@ -250,7 +339,7 @@ func getProxyParam(param *sshParam) {
 		return
 	}
 	if proxyJump != "" {
-		param.proxies = strings.Split(proxyJump, ",")
+		param.proxyHosts = strings.Split(proxyJump, ",")
 		return
 	}
 
@@ -259,19 +348,19 @@ func getProxyParam(param *sshParam) {
 		return
 	}
 	if proxyCommand != "" {
-		param.command = proxyCommand
+		param.proxyCommand = proxyCommand
 		return
 	}
 
 	proxyJump = getConfig(args, "ProxyJump")
 	if proxyJump != "" && !strings.EqualFold(proxyJump, "none") {
-		param.proxies = strings.Split(proxyJump, ",")
+		param.proxyHosts = strings.Split(proxyJump, ",")
 		return
 	}
 
 	proxyCommand = getConfig(args, "ProxyCommand")
 	if proxyCommand != "" && !strings.EqualFold(proxyCommand, "none") {
-		param.command = proxyCommand
+		param.proxyCommand = proxyCommand
 		return
 	}
 }
@@ -340,9 +429,9 @@ func (p *cmdPipe) Close() error {
 }
 
 func execProxyCommand(param *sshParam) (net.Conn, string, error) {
-	expandedCommand, err := expandTokens(param.command, param, "%hnpr")
+	expandedCommand, err := expandTokens(param.proxyCommand, param, "%hnpr")
 	if err != nil {
-		return nil, "", fmt.Errorf("expand proxy command [%s] failed: %v", param.command, err)
+		return nil, "", fmt.Errorf("expand proxy command [%s] failed: %v", param.proxyCommand, err)
 	}
 	command := resolveHomeDir(expandedCommand)
 	debug("exec proxy command: %s", command)
@@ -407,7 +496,7 @@ func execProxyCommand(param *sshParam) (net.Conn, string, error) {
 		}()
 	}
 
-	pipe := &cmdPipe{cmd: cmd, stdin: cmdIn, stdout: stdoutReader, addr: param.addr}
+	pipe := &cmdPipe{cmd: cmd, stdin: cmdIn, stdout: stdoutReader, addr: param.serverAddr}
 
 	go func() {
 		if err := cmd.Wait(); err != nil && !pipe.closed.Load() {
@@ -446,14 +535,14 @@ func parseRemoteCommand(param *sshParam) (string, error) {
 	return expandedCmd, nil
 }
 
-func parseCmdAndTTY(param *sshParam) (cmd string, tty bool, err error) {
+func parseCmdAndTTY(param *sshParam) (cmd string, tty, force bool, err error) {
 	cmd, err = parseRemoteCommand(param)
 	if err != nil {
 		return
 	}
 
 	args := param.args
-	if args.DisableTTY && args.ForceTTY {
+	if args.DisableTTY && args.RequestTTY {
 		err = errors.New("cannot specify -t with -T")
 		return
 	}
@@ -461,7 +550,10 @@ func parseCmdAndTTY(param *sshParam) (cmd string, tty bool, err error) {
 		tty = false
 		return
 	}
-	if args.ForceTTY {
+
+	// TODO: Extend trzsz/go-arg to recognize custom types implementing IsBoolFlag(),
+	// then replace RequestTTY with a type that tracks repeated -t flags.
+	if args.RequestTTY {
 		tty = true
 		return
 	}
@@ -473,7 +565,7 @@ func parseCmdAndTTY(param *sshParam) (cmd string, tty bool, err error) {
 	case "no", "false":
 		tty = false
 	case "force":
-		tty = true
+		tty, force = true, true
 	case "yes", "true":
 		tty = isTerminal
 	default:
@@ -557,6 +649,9 @@ func getNetworkAddressFamily(args *sshArgs) (string, bool, bool) {
 	}
 }
 
+// getConnectTimeout returns the connection timeout specified by the ConnectTimeout option.
+// A value of 0 means no timeout, so it returns a very long positive duration to avoid
+// requiring callers to handle non-positive timeouts specially.
 func getConnectTimeout(args *sshArgs) time.Duration {
 	connectTimeout := getOptionConfig(args, "ConnectTimeout")
 	if connectTimeout == "" {
@@ -582,7 +677,7 @@ func getClientConfig(param *sshParam) (*ssh.ClientConfig, error) {
 		return nil, err
 	}
 	return &ssh.ClientConfig{
-		User:              param.user,
+		User:              param.loginUser,
 		Auth:              authMethods,
 		Timeout:           getConnectTimeout(param.args),
 		HostKeyCallback:   hostKeyCallback,
@@ -595,65 +690,165 @@ func getClientConfig(param *sshParam) (*ssh.ClientConfig, error) {
 }
 
 func connectViaProxyJump(param *sshParam, config *ssh.ClientConfig) (SshClient, error) {
-	debug("login to [%s] via proxy jump [%s] addr: %s", param.args.Destination, param.proxy.name, param.addr)
+	proxy := param.proxyClient
+	debug("login to [%s] via proxy jump [%s] addr: %s", param.args.Destination, proxy.name, param.serverAddr)
 	network, _, _ := getNetworkAddressFamily(param.args)
-	conn, err := param.proxy.client.DialTimeout(network, param.addr, config.Timeout)
+	conn, err := proxy.client.DialTimeout(network, param.serverAddr, config.Timeout)
 	if err != nil {
-		return nil, fmt.Errorf("proxy jump [%s] dial [%s] [%s] failed: %v", param.proxy.name, network, param.addr, err)
+		return nil, fmt.Errorf("proxy jump [%s] dial [%s] [%s] failed: %v", proxy.name, network, param.serverAddr, err)
 	}
-	ncc, chans, reqs, err := ssh.NewClientConn(&connWithTimeout{conn, config.Timeout, true}, param.addr, config)
+	ncc, chans, reqs, err := ssh.NewClientConn(&connWithTimeout{conn, config.Timeout, true}, param.serverAddr, config)
 	if err != nil {
 		_ = conn.Close()
-		return nil, fmt.Errorf("proxy jump [%s] new conn [%s] failed: %v", param.proxy.name, param.addr, err)
+		return nil, fmt.Errorf("proxy jump [%s] new conn [%s] failed: %v", proxy.name, param.serverAddr, err)
 	}
-	debug("login to [%s] via proxy jump [%s] success", param.args.Destination, param.proxy.name)
+	debug("login to [%s] via proxy jump [%s] success", param.args.Destination, proxy.name)
 	addOnExitFunc(func() {
-		_ = param.proxy.client.Close()
-		debug("proxy jump [%s] close completed", param.proxy.name)
+		if err := proxy.client.Close(); err != nil {
+			debug("proxy jump [%s] close failed: %v", proxy.name, err)
+			return
+		}
+		debug("proxy jump [%s] close completed", proxy.name)
 	})
 	return sshNewClient(ncc, chans, reqs), nil
 }
 
 func connectViaProxyCommand(param *sshParam, config *ssh.ClientConfig) (SshClient, error) {
 	conn, cmd, err := execProxyCommand(param)
-	debug("login to [%s] via proxy command [%s] addr: %s", param.args.Destination, cmd, param.addr)
+	debug("login to [%s] via proxy command [%s] addr: %s", param.args.Destination, cmd, param.serverAddr)
 	if err != nil {
 		return nil, fmt.Errorf("proxy command [%s] exec failed: %v", cmd, err)
 	}
-	ncc, chans, reqs, err := ssh.NewClientConn(&connWithTimeout{conn, config.Timeout, true}, param.addr, config)
+	ncc, chans, reqs, err := ssh.NewClientConn(&connWithTimeout{conn, config.Timeout, true}, param.serverAddr, config)
 	if err != nil {
 		_ = conn.Close()
-		return nil, fmt.Errorf("proxy command [%s] new conn [%s] failed: %v", cmd, param.addr, err)
+		return nil, fmt.Errorf("proxy command [%s] new conn [%s] failed: %v", cmd, param.serverAddr, err)
 	}
 	debug("login to [%s] via proxy command [%s] success", param.args.Destination, cmd)
 	return sshNewClient(ncc, chans, reqs), nil
 }
 
 func connectDirectly(param *sshParam, config *ssh.ClientConfig) (SshClient, error) {
-	debug("login to [%s] addr: %s", param.args.Destination, param.addr)
+	debug("login to [%s] addr: %s", param.args.Destination, param.serverAddr)
 	var dialer net.Dialer
 	if config.Timeout > 0 {
 		dialer.Timeout = config.Timeout
 	}
 	network, _, _ := getNetworkAddressFamily(param.args)
-	conn, err := dialer.Dial(network, param.addr)
+	conn, err := dialer.Dial(network, param.serverAddr)
 	if err != nil {
-		return nil, fmt.Errorf("login to [%s] dial [%s] [%s] failed: %v", param.args.Destination, network, param.addr, err)
+		return nil, fmt.Errorf("login to [%s] dial [%s] [%s] failed: %v", param.args.Destination, network, param.serverAddr, err)
 	}
-	ncc, chans, reqs, err := ssh.NewClientConn(&connWithTimeout{conn, config.Timeout, true}, param.addr, config)
+	ncc, chans, reqs, err := ssh.NewClientConn(&connWithTimeout{conn, config.Timeout, true}, param.serverAddr, config)
 	if err != nil {
 		_ = conn.Close()
-		return nil, fmt.Errorf("login to [%s] new conn [%s] failed: %v", param.args.Destination, param.addr, err)
+		return nil, fmt.Errorf("login to [%s] new conn [%s] failed: %v", param.args.Destination, param.serverAddr, err)
 	}
 	debug("login to [%s] success", param.args.Destination)
 	return sshNewClient(ncc, chans, reqs), nil
 }
 
+// loginProxyHosts establishes the proxy jump chain for the current SSH hop.
+// It returns the proxy client for the last proxy hop.
+func loginProxyHosts(param *sshParam, requiredUDP udpModeType) (lastProxy *proxyJump, retErr error) {
+	args := param.args
+	effectiveUDP := requiredUDP
+	proxyArgs := make([]*sshArgs, len(param.proxyHosts))
+	udpModes := make([]udpModeType, len(param.proxyHosts))
+
+	var created []*proxyJump
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		for i := len(created) - 1; i >= 0; i-- {
+			if err := created[i].client.Close(); err != nil {
+				debug("close proxy jump [%s] after login failure: %v", created[i].name, err)
+			}
+		}
+	}()
+
+	for i := len(proxyArgs) - 1; i >= 0; i-- { // init proxy udp mode
+		proxyArgs[i] = &sshArgs{
+			Destination:  param.proxyHosts[i],
+			ConfigFile:   args.ConfigFile,
+			ExConfigFile: args.ExConfigFile,
+			DNS:          args.DNS,
+			Debug:        args.Debug,
+			DebugFile:    args.DebugFile,
+		}
+
+		udpMode := getUdpMode(proxyArgs[i])
+		if effectiveUDP != kUdpModeNo && udpMode == kUdpModeNo {
+			udpMode = effectiveUDP
+		}
+		if effectiveUDP == kUdpModeNo && udpMode != kUdpModeNo {
+			initGlobalUdpAliveTimeout(proxyArgs[i])
+			effectiveUDP = udpMode
+		}
+		udpModes[i] = udpMode
+	}
+
+	for i, proxyName := range param.proxyHosts { // proxy login
+		proxyParam, err := getSshParam(proxyArgs[i], true)
+		if err != nil {
+			return nil, err
+		}
+
+		nextMode := requiredUDP
+		if i+1 < len(udpModes) {
+			nextMode = udpModes[i+1]
+		}
+		proxyParam.nextHopUsesUDP = nextMode != kUdpModeNo
+
+		proxyClient, _, err := sshLogin(proxyParam, lastProxy, udpModes[i])
+		if err != nil {
+			return nil, err
+		}
+		if proxyParam.muxHandled {
+			return nil, fmt.Errorf("proxy jump [%s] did not establish a connection (exit code %d)", proxyName, proxyParam.muxExitCode)
+		}
+		if proxyClient == nil {
+			return nil, fmt.Errorf("proxy jump [%s] returned a nil client", proxyName)
+		}
+		lastProxy = &proxyJump{client: proxyClient, name: proxyName}
+		created = append(created, lastProxy)
+	}
+
+	return lastProxy, nil
+}
+
 func tcpLogin(param *sshParam, proxy *proxyJump, requiredUDP udpModeType) (SshClient, error) {
 	// ssh multiplexing
-	if client := connectViaControl(param); client != nil {
-		// The client is connected to a local master through ControlPath.
-		param.controlClient = true
+	client, err := handleControlMultiplexing(param)
+	if param.muxHandled {
+		return nil, err
+	}
+	if err != nil {
+		return nil, err
+	}
+	if client != nil {
+		// The mux client provides an SSH session for starting tsshd, but does not
+		// expose the control master's underlying UDP client as a ProxyClient.
+		// Establish the upstream ProxyJump chain here when this hop needs its own
+		// UDP client, so udpLogin can use it for UDP forwarding.
+		if param.needsUDP() && proxy == nil && len(param.proxyHosts) > 0 {
+			proxy, err = loginProxyHosts(param, requiredUDP)
+			if err != nil {
+				_ = client.Close()
+				return nil, err
+			}
+			if proxy != nil {
+				addOnExitFunc(func() {
+					if err := proxy.client.Close(); err != nil {
+						debug("proxy jump [%s] close failed: %v", proxy.name, err)
+						return
+					}
+					debug("proxy jump [%s] close completed", proxy.name)
+				})
+			}
+		}
+		param.proxyClient = proxy
 		return client, nil
 	}
 
@@ -668,61 +863,35 @@ func tcpLogin(param *sshParam, proxy *proxyJump, requiredUDP udpModeType) (SshCl
 
 	// connect via proxy jump
 	if proxy != nil {
-		param.proxy = proxy
+		param.proxyClient = proxy
 		client, err := connectViaProxyJump(param, config)
 		return client, err
 	}
 
 	// connect via proxy command
-	if param.command != "" {
+	if param.proxyCommand != "" {
 		client, err := connectViaProxyCommand(param, config)
 		return client, err
 	}
 
 	// no proxy
-	if len(param.proxies) == 0 {
+	if len(param.proxyHosts) == 0 {
 		client, err := connectDirectly(param, config)
 		return client, err
 	}
 
 	// has proxies
-	effectiveUDP := requiredUDP
-	udpModes := make([]udpModeType, len(param.proxies))
-	for i := len(param.proxies) - 1; i >= 0; i-- { // init proxy udp mode
-		proxyArgs := &sshArgs{Destination: param.proxies[i]}
-		udpMode := getUdpMode(proxyArgs)
-		if effectiveUDP != kUdpModeNo && udpMode == kUdpModeNo {
-			udpMode = effectiveUDP
-		}
-		if effectiveUDP == kUdpModeNo && udpMode != kUdpModeNo {
-			initGlobalUdpAliveTimeout(proxyArgs)
-			effectiveUDP = udpMode
-		}
-		udpModes[i] = udpMode
+	proxy, err = loginProxyHosts(param, requiredUDP)
+	if err != nil {
+		return nil, err
 	}
-	for i, proxyName := range param.proxies { // proxy login
-		proxyParam, err := getSshParam(&sshArgs{Destination: proxyName}, true)
-		if err != nil {
-			return nil, err
-		}
-		nextMode := requiredUDP
-		if i+1 < len(udpModes) {
-			nextMode = udpModes[i+1]
-		}
-		proxyParam.asUdpProxy = nextMode != kUdpModeNo
-		proxyClient, err := sshLogin(proxyParam, proxy, udpModes[i])
-		if err != nil {
-			return nil, err
-		}
-		proxy = &proxyJump{client: proxyClient, name: proxyName}
-	}
-	param.proxy = proxy
-	client, err := connectViaProxyJump(param, config)
-	return client, err
+	param.proxyClient = proxy
+	return connectViaProxyJump(param, config)
 }
 
-func sshLogin(param *sshParam, proxy *proxyJump, requiredUDP udpModeType) (SshClient, error) {
+func sshLogin(param *sshParam, proxy *proxyJump, requiredUDP udpModeType) (SshClient, *forwardManager, error) {
 	// init udp mode
+	param.configUdpMode = param.udpMode
 	if requiredUDP != kUdpModeNo && param.udpMode == kUdpModeNo {
 		param.udpMode = requiredUDP
 	}
@@ -737,19 +906,22 @@ func sshLogin(param *sshParam, proxy *proxyJump, requiredUDP udpModeType) (SshCl
 
 	// tcp login
 	tcpClient, err := tcpLogin(param, proxy, requiredUDP)
+	if param.muxHandled {
+		return nil, nil, err
+	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	// If UDP is disabled or the client is connected to a UDP master,
-	// return the TCP client without performing another UDP login,
-	// unless this proxy's next hop requires UDP.
-	if param.udpMode == kUdpModeNo || (param.controlClient && param.udpTransport && !param.asUdpProxy) {
-		startNativeControlMaster(param, tcpClient)
-		return tcpClient, nil
+	// Reuse the existing SSH client when no separate UDP client is needed.
+	// Otherwise, establish this hop's UDP client through udpLogin, using the
+	// upstream UDP proxy when available.
+	if !param.needsUDP() {
+		fwdMgr := startNativeControlMaster(param, tcpClient)
+		return tcpClient, fwdMgr, nil
 	}
 
-	// The TCP client may be connected to an OpenSSH master through ControlPath.
+	// The TCP client may be connected to an OpenSSH control master through ControlPath.
 	// UDP login establishes a direct connection, so clear controlClient and
 	// mark the transport as UDP.
 	param.controlClient, param.udpTransport = false, true
@@ -757,20 +929,24 @@ func sshLogin(param *sshParam, proxy *proxyJump, requiredUDP udpModeType) (SshCl
 	// udp login
 	udpClient, err := udpLogin(param, tcpClient)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	startNativeControlMaster(param, udpClient)
-	return udpClient, nil
+	fwdMgr := startNativeControlMaster(param, udpClient)
+	return udpClient, fwdMgr, nil
 }
 
-// startNativeControlMaster makes this process the control master if connectViaControl chose it.
-func startNativeControlMaster(param *sshParam, client SshClient) {
-	if param.muxMasterPath == "" {
-		return
+// startNativeControlMaster starts the control master when this process was selected to host it.
+func startNativeControlMaster(param *sshParam, client SshClient) *forwardManager {
+	if !param.asMuxMaster {
+		return nil
 	}
-	if _, err := startMuxMaster(param, client, param.muxMasterPath); err != nil {
-		warning("start control master failed: %v", err)
+
+	fwdMgr := newForwardManager(param, client)
+	if _, err := startMuxMaster(param, client, fwdMgr); err != nil {
+		warning("start tssh control master failed: %v", err)
 	}
+
+	return fwdMgr
 }
 
 func keepAlive(sshConn *sshConnection) {
@@ -910,44 +1086,45 @@ func keepAlive(sshConn *sshConnection) {
 	}()
 }
 
+// sshConnect initializes the SSH parameters and establishes the complete SSH
+// connection, including any proxy hops. If multiplexing completes the login,
+// it returns a connection carrying the mux result so sshStart can return
+// without starting a normal session.
 func sshConnect(args *sshArgs) (*sshConnection, error) {
+	// init ssh param
 	param, err := getSshParam(args, false)
 	if err != nil {
 		return nil, err
 	}
-	return sshConnectWithParam(param)
-}
-
-func sshConnectWithParam(param *sshParam) (*sshConnection, error) {
-	args := param.args
 
 	// init log level
 	_ = setupLogLevel(args)
 
-	// parse cmd and tty
-	cmd, tty, err := parseCmdAndTTY(param)
-	if err != nil {
-		return nil, err
-	}
-
 	// allocate a tty for upload with expect when tty is not enabled
-	if !tty && len(args.UploadFile.values) > 0 && getExpectCount(args, "") > 0 {
-		tty = true
+	if !param.requestTTY && len(param.args.UploadFile.values) > 0 && getExpectCount(param.args, "") > 0 {
+		param.requestTTY = true
 	}
 
 	// ssh login
-	client, err := sshLogin(param, nil, kUdpModeNo)
+	client, fwdMgr, err := sshLogin(param, nil, kUdpModeNo)
+	cleanupAfterLogin()
+	if param.muxHandled {
+		// return the mux result without creating a normal connection.
+		return &sshConnection{param: param}, err
+	}
 	if err != nil {
 		return nil, err
 	}
 	sshLoginSuccess.Store(true)
 
+	if fwdMgr == nil {
+		fwdMgr = newForwardManager(param, client)
+	}
 	sshConn := &sshConnection{
 		exitChan: make(chan int, 1),
 		client:   client,
 		param:    param,
-		cmd:      cmd,
-		tty:      tty,
+		fwdMgr:   fwdMgr,
 	}
 
 	// init global sshConn for udp mode
@@ -961,8 +1138,14 @@ func sshConnectWithParam(param *sshParam) (*sshConnection, error) {
 		keepAlive(sshConn)
 	}
 
-	//  cleanup
-	cleanupAfterLogin()
+	// If this process is a persist helper, use the established SSH connection
+	// to serve as the tssh control master. The helper serves multiplexed clients
+	// until the control master exits according to ControlPersist.
+	if err := runMuxPersistMaster(sshConn); err != nil {
+		// Return sshConn even on error so the caller can inspect muxHandled
+		// and muxExitCode, rather than treating this as an SSH login failure.
+		return sshConn, err
+	}
 
 	return sshConn, nil
 }

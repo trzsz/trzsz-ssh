@@ -26,6 +26,7 @@ package tssh
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"time"
@@ -33,31 +34,39 @@ import (
 	"github.com/trzsz/trzsz-go/trzsz"
 )
 
-func execTrzUpload(sshConn *sshConnection) int {
-	if len(sshConn.param.args.UploadFile.values) == 0 {
-		return 0
+func execTrzUpload(sshConn *sshConnection) (int, error) {
+	args := sshConn.param.args
+
+	if args.InstallTrzsz {
+		execInstallTrzsz(args, sshConn.client)
 	}
 
-	expectCount := getExpectCount(sshConn.param.args, "")
+	if err := openSession(sshConn); err != nil {
+		return kExitCodeOpenSession, fmt.Errorf("open session for file upload failed: %v", err)
+	}
+
+	expectCount := getExpectCount(args, "")
 	if expectCount > 0 {
 		// start a shell for expect interactions
 		if err := sshConn.session.Shell(); err != nil {
-			warning("start shell before trz upload failed: %v", err)
-			return kExitCodeShellFailed
+			return kExitCodeShellFailed, fmt.Errorf("start shell before trz upload failed: %v", err)
 		}
 		// execute expect interactions
 		execExpectInteractions(sshConn)
 	}
 
-	wrapStdIO(nil, nil, sshConn.serverErr, 0, 0, sshConn)
+	go func() {
+		_, _ = io.Copy(os.Stderr, sshConn.io.serverErr)
+	}()
+
 	trzsz.SetAffectedByWindows(false)
 	width, _, err := getTerminalSize()
-	if err == nil {
+	if err != nil {
 		width = 80
 	}
-	trzszFilter := trzsz.NewTrzszFilter(os.Stdin, os.Stdout, sshConn.serverIn, sshConn.serverOut, trzsz.TrzszOptions{
+	trzszFilter := trzsz.NewTrzszFilter(os.Stdin, os.Stdout, sshConn.io.serverIn, sshConn.io.serverOut, trzsz.TrzszOptions{
 		TerminalColumns: int32(width),
-		DetectTraceLog:  sshConn.param.args.TraceLog,
+		DetectTraceLog:  args.TraceLog,
 		EnableZmodem:    true,
 	})
 	defer trzszFilter.Close()
@@ -71,34 +80,30 @@ func execTrzUpload(sshConn *sshConnection) int {
 		return conn
 	})
 
-	files := sshConn.param.args.UploadFile.values
+	files := args.UploadFile.values
 	errCh, err := trzszFilter.OneTimeUpload(files)
 	if err != nil {
-		warning("uplaod %v failed: %v", files, err)
-		return kExitCodeTrzPreError
+		return kExitCodeTrzPreError, fmt.Errorf("upload %v failed: %v", files, err)
 	}
 
-	cmd := sshConn.cmd
+	cmd := sshConn.param.remoteCommand
 	if cmd == "" {
 		cmd = "trz -d"
 	}
 
 	if expectCount > 0 {
 		// the shell is already running, so execute the command through its stdin.
-		if _, err := sshConn.serverIn.Write([]byte(cmd + "\r")); err != nil {
-			warning("send command [%s] failed: %v", cmd, err)
-			return kExitCodeTrzRunError
+		if _, err := sshConn.io.serverIn.Write([]byte(cmd + "\r")); err != nil {
+			return kExitCodeTrzRunError, fmt.Errorf("send command [%s] failed: %v", cmd, err)
 		}
 	} else {
 		if err := sshConn.session.Start(cmd); err != nil {
-			warning("start command [%s] failed: %v", cmd, err)
-			return kExitCodeTrzRunError
+			return kExitCodeTrzRunError, fmt.Errorf("start command [%s] failed: %v", cmd, err)
 		}
 	}
 
 	if err := <-errCh; err != nil {
-		warning("upload %v failed: %v", files, err)
-		return kExitCodeTrzRetError
+		return kExitCodeTrzRetError, fmt.Errorf("upload %v failed: %v", files, err)
 	}
 
 	if expectCount > 0 {
@@ -107,5 +112,5 @@ func execTrzUpload(sshConn *sshConnection) int {
 	} else {
 		_ = sshConn.session.Wait()
 	}
-	return 0
+	return 0, nil
 }

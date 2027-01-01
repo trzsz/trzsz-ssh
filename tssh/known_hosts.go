@@ -305,7 +305,7 @@ func getHostKeyCallback(param *sshParam) (ssh.HostKeyCallback, []string, error) 
 		}
 	}
 
-	return hostKeyCallback, khdb.HostKeyAlgorithms(param.addr), err
+	return hostKeyCallback, khdb.HostKeyAlgorithms(param.serverAddr), err
 }
 
 func warnChangedKey(key ssh.PublicKey) {
@@ -333,7 +333,7 @@ func removeHostKey(path string, param *sshParam) error {
 	}
 	filePerm := info.Mode().Perm()
 
-	normalizedTarget := knownhosts.Normalize(param.addr)
+	normalizedTarget := knownhosts.Normalize(param.serverAddr)
 
 	inputLines := bytes.Split(input, []byte{'\n'})
 	outputLines := make([][]byte, 0, len(inputLines))

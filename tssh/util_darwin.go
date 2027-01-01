@@ -27,6 +27,7 @@ package tssh
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"regexp"
@@ -156,4 +157,30 @@ func shouldPauseReconnect() (bool, string) {
 	}
 
 	return false, ""
+}
+
+func readPeerCredentials(fd int) (peerCredentials, bool, error) {
+	cred, err := unix.GetsockoptXucred(fd, unix.SOL_LOCAL, unix.LOCAL_PEERCRED)
+	if err != nil {
+		return peerCredentials{}, true, fmt.Errorf("getsockopt(LOCAL_PEERCRED) failed: %w", err)
+	}
+	if cred.Version != 0 {
+		return peerCredentials{}, true, fmt.Errorf("unsupported xucred version: %d", cred.Version)
+	}
+	if cred.Ngroups < 1 || int(cred.Ngroups) > len(cred.Groups) {
+		return peerCredentials{}, true, fmt.Errorf("invalid xucred group count: %d", cred.Ngroups)
+	}
+
+	var pid int
+	if v, err := unix.GetsockoptInt(fd, unix.SOL_LOCAL, unix.LOCAL_PEERPID); err != nil {
+		debug("get peer PID failed: %v", err)
+	} else {
+		pid = v
+	}
+
+	return peerCredentials{
+		pid: pid,
+		uid: cred.Uid,
+		gid: cred.Groups[0],
+	}, true, nil
 }

@@ -25,6 +25,7 @@ SOFTWARE.
 package tssh
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -123,9 +124,12 @@ func getGSSAPIWithMICAuthMethod(param *sshParam) ssh.AuthMethod {
 		return nil
 	}
 
-	hostName := param.host
-	if ips, _ := net.LookupIP(param.host); len(ips) > 0 {
-		if names, _ := net.LookupAddr(ips[0].String()); len(names) > 0 {
+	hostName := param.serverHost
+	ctx, cancel := context.WithTimeout(context.Background(), getConnectTimeout(param.args))
+	defer cancel()
+	if ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", param.serverHost); err == nil && len(ips) > 0 {
+		ip := ips[0].WithZone("").Unmap()
+		if names, err := net.DefaultResolver.LookupAddr(ctx, ip.String()); err == nil && len(names) > 0 {
 			hostName = strings.TrimRight(names[0], ".")
 		}
 	}

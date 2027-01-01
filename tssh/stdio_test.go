@@ -33,48 +33,57 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestWrapStdIOPreservesRedirectedBytes(t *testing.T) {
+func TestStdioForwarderPreservesBytes(t *testing.T) {
 	payload := []byte("\r\n\n\r\x00\x1a\x1b\x80\xff")
 	for i := 0; i < 256; i++ {
 		payload = append(payload, byte(i))
 	}
 
-	stdin, stdout, stderr := os.Stdin, os.Stdout, os.Stderr
-	t.Cleanup(func() { os.Stdin, os.Stdout, os.Stderr = stdin, stdout, stderr })
-	files := make([]*os.File, 3)
+	files := make([]*os.File, 2)
 	for i := range files {
 		file, err := os.CreateTemp(t.TempDir(), "stdio")
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = file.Close() })
 		files[i] = file
 	}
-	_, err := files[0].Write(payload)
-	require.NoError(t, err)
-	_, err = files[0].Seek(0, io.SeekStart)
-	require.NoError(t, err)
-	os.Stdin, os.Stdout, os.Stderr = files[0], files[1], files[2]
 
-	serverIn, writer := io.Pipe()
+	serverIn, inputWriter := io.Pipe()
 	defer func() { _ = serverIn.Close() }()
-	conn := &sshConnection{param: &sshParam{args: &sshArgs{}}}
-	wrapStdIO(writer, bytes.NewReader(payload), bytes.NewReader(payload), 0, 0, conn)
+	f := &stdioForwarder{
+		localStdin:  bytes.NewReader(payload),
+		localStdout: files[0],
+		localStderr: files[1],
+		sessIO: &sessionIO{
+			serverIn:  inputWriter,
+			serverOut: bytes.NewReader(payload),
+			serverErr: bytes.NewReader(payload),
+		},
+	}
+	f.forwardStdio()
+
 	input, err := io.ReadAll(serverIn)
 	require.NoError(t, err)
-	outputWaitGroup.Wait()
+	f.waitInput()
+	f.waitOutput()
 	require.Equal(t, payload, input, "stdin")
 	for i, name := range []string{"stdout", "stderr"} {
-		_, err := files[i+1].Seek(0, io.SeekStart)
+		_, err := files[i].Seek(0, io.SeekStart)
 		require.NoError(t, err)
-		output, err := io.ReadAll(files[i+1])
+		output, err := io.ReadAll(files[i])
 		require.NoError(t, err)
 		require.Equal(t, payload, output, name)
 	}
 }
 
+type bufferWriteCloser struct {
+	bytes.Buffer
+}
+
+func (*bufferWriteCloser) Close() error {
+	return nil
+}
+
 func TestForwardWindowsConsoleNewlines(t *testing.T) {
-	terminal := isTerminal
-	isTerminal = false
-	t.Cleanup(func() { isTerminal = terminal })
 	for _, tty := range []bool{false, true} {
 		name := "no-pty"
 		if tty {
@@ -87,20 +96,24 @@ func TestForwardWindowsConsoleNewlines(t *testing.T) {
 				inputWant = []byte("line\n")
 				outputWant = []byte("line\r\n")
 			}
-			conn := &sshConnection{tty: tty, param: &sshParam{args: &sshArgs{}}}
-			reader, writer := io.Pipe()
-			defer func() { _ = reader.Close() }()
-			go forwardInput(bytes.NewReader(inputPayload), writer, true, 0, 0, conn)
-			input, err := io.ReadAll(reader)
-			require.NoError(t, err)
-			require.Equal(t, inputWant, input)
+
+			input := &bufferWriteCloser{}
+			f := &stdioForwarder{
+				localStdin: bytes.NewReader(inputPayload),
+				sessIO:     &sessionIO{serverIn: input},
+				requestTTY: tty,
+			}
+			f.forwardInput(true)
+			require.Equal(t, inputWant, input.Bytes())
 
 			file, err := os.CreateTemp(t.TempDir(), "stdout")
 			require.NoError(t, err)
 			defer func() { _ = file.Close() }()
-			forwardOutput(bytes.NewReader(outputPayload), file, true, tty)
+
+			f.forwardOutput(bytes.NewReader(outputPayload), file, true)
 			_, err = file.Seek(0, io.SeekStart)
 			require.NoError(t, err)
+
 			output, err := io.ReadAll(file)
 			require.NoError(t, err)
 			require.Equal(t, outputWant, output)

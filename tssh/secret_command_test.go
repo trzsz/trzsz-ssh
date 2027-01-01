@@ -78,7 +78,7 @@ func TestExecSecretCommandTokens(t *testing.T) {
 
 	assert.Equal("myhost", execSecretCommand(param, "echo %h"))
 	assert.Equal("22", execSecretCommand(param, "echo %p"))
-	assert.Equal(param.user, execSecretCommand(param, "echo %r"))
+	assert.Equal(param.loginUser, execSecretCommand(param, "echo %r"))
 }
 
 func TestGetSecretConfigWithCommand(t *testing.T) {

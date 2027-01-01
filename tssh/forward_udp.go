@@ -25,11 +25,11 @@ SOFTWARE.
 package tssh
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -61,7 +61,7 @@ type udpLocalForwarder struct {
 	remoteNet   string
 	remoteAddr  string
 	localConn   net.PacketConn
-	fwdConfig   *forwardCfg
+	fwdSpec     *forwardSpec
 	fwdSessions map[string]*udpForwardSession
 	warnMutex   sync.Mutex
 	lastWarn    map[string]int64
@@ -88,7 +88,22 @@ func (f *udpLocalForwarder) warning(format string, args ...any) {
 }
 
 func (f *udpLocalForwarder) run() {
-	defer func() { _ = f.localConn.Close() }()
+	defer func() {
+		_ = f.localConn.Close()
+
+		f.closeSessions()
+
+		udpLocalForwarderMutex.Lock()
+		defer udpLocalForwarderMutex.Unlock()
+		for i, fwd := range udpLocalForwarderList {
+			if fwd == f {
+				udpLocalForwarderList[i] = udpLocalForwarderList[len(udpLocalForwarderList)-1]
+				udpLocalForwarderList[len(udpLocalForwarderList)-1] = nil
+				udpLocalForwarderList = udpLocalForwarderList[:len(udpLocalForwarderList)-1]
+				break
+			}
+		}
+	}()
 
 	udpLocalForwarderMutex.Lock()
 	udpLocalForwarderList = append(udpLocalForwarderList, f)
@@ -99,26 +114,15 @@ func (f *udpLocalForwarder) run() {
 		n, addr, err := f.localConn.ReadFrom(buf)
 		if err != nil {
 			if tsshd.IsClosedError(err) {
-				debug("udp local forwarding [%v] local closed: %v", f.fwdConfig, err)
+				debug("%s local closed: %v", f.fwdSpec, err)
 				break
 			}
-			warning("udp local forwarding [%v] read failed: %v", f.fwdConfig, err)
+			warning("%s read failed: %v", f.fwdSpec, err)
 			break
 		}
 
 		f.handlePacket(addr, buf[:n])
 	}
-
-	udpLocalForwarderMutex.Lock()
-	for i, fwd := range udpLocalForwarderList {
-		if fwd == f {
-			udpLocalForwarderList[i] = udpLocalForwarderList[len(udpLocalForwarderList)-1]
-			udpLocalForwarderList[len(udpLocalForwarderList)-1] = nil
-			udpLocalForwarderList = udpLocalForwarderList[:len(udpLocalForwarderList)-1]
-			break
-		}
-	}
-	udpLocalForwarderMutex.Unlock()
 }
 
 func (f *udpLocalForwarder) handlePacket(clientAddr net.Addr, data []byte) {
@@ -135,9 +139,9 @@ func (f *udpLocalForwarder) handlePacket(clientAddr net.Addr, data []byte) {
 		conn, err := f.client.DialUDP(f.remoteNet, f.remoteAddr, f.timeout)
 		if err != nil {
 			if reason := forwardDeniedReason(err, f.remoteNet); reason != "" {
-				f.warning("The udp local forwarding [%v] was denied. %s", f.fwdConfig, reason)
+				f.warning("%s was denied. %s", f.fwdSpec, reason)
 			} else {
-				f.warning("udp local forwarding [%v] dial [%s] [%s] failed: %v", f.fwdConfig, f.remoteNet, f.remoteAddr, err)
+				f.warning("%s dial [%s] [%s] failed: %v", f.fwdSpec, f.remoteNet, f.remoteAddr, err)
 			}
 			return
 		}
@@ -156,15 +160,15 @@ func (f *udpLocalForwarder) handlePacket(clientAddr net.Addr, data []byte) {
 			if err := conn.Consume(func(data []byte) error {
 				session.lastActive.Store(time.Now().Unix())
 				if _, err := f.localConn.WriteTo(data, clonedClientAddr); err != nil {
-					f.warning("udp local forwarding [%v] write to [%s] failed: %v", f.fwdConfig, clientKey, err)
+					f.warning("%s write to [%s] failed: %v", f.fwdSpec, clientKey, err)
 				}
 				return nil
 			}); err != nil {
 				if tsshd.IsClosedError(err) {
-					debug("udp local forwarding [%v] consume closed: %v", f.fwdConfig, err)
+					debug("%s consume closed: %v", f.fwdSpec, err)
 					return
 				}
-				f.warning("udp local forwarding [%v] consume failed: %v", f.fwdConfig, err)
+				f.warning("%s consume failed: %v", f.fwdSpec, err)
 			}
 		}()
 	}
@@ -172,7 +176,7 @@ func (f *udpLocalForwarder) handlePacket(clientAddr net.Addr, data []byte) {
 	session.lastActive.Store(time.Now().Unix())
 
 	if err := session.remoteConn.Write(data); err != nil {
-		f.warning("udp local forwarding [%v] write failed: %v", f.fwdConfig, err)
+		f.warning("%s write failed: %v", f.fwdSpec, err)
 		_ = session.remoteConn.Close()
 		delete(f.fwdSessions, clientKey)
 	}
@@ -197,10 +201,24 @@ func (f *udpLocalForwarder) cleanupTimeout(fwdExpireBefore, warnExpireBefore int
 	f.warnMutex.Unlock()
 }
 
+func (f *udpLocalForwarder) closeSessions() {
+	f.mutex.Lock()
+	sessions := make([]*udpForwardSession, 0, len(f.fwdSessions))
+	for key, session := range f.fwdSessions {
+		delete(f.fwdSessions, key)
+		sessions = append(sessions, session)
+	}
+	f.mutex.Unlock()
+
+	for _, session := range sessions {
+		_ = session.remoteConn.Close()
+	}
+}
+
 type udpRemoteForwarder struct {
 	localConn  io.ReadWriteCloser
 	remoteConn PacketConn
-	fwdConfig  *forwardCfg
+	fwdSpec    *forwardSpec
 	lastActive atomic.Int64
 	closed     atomic.Bool
 }
@@ -232,11 +250,11 @@ func (f *udpRemoteForwarder) run() {
 			f.lastActive.Store(time.Now().Unix())
 			if _, err := f.localConn.Write(buf); err != nil {
 				if tsshd.IsClosedError(err) {
-					debug("udp remote forwarding [%s] write to local closed: %v", f.fwdConfig, err)
+					debug("%s write to local closed: %v", f.fwdSpec, err)
 					return err
 				}
 				warnOnce.Do(func() {
-					warning("udp remote forwarding [%s] write to local failed: %v", f.fwdConfig, err)
+					warning("%s write to local failed: %v", f.fwdSpec, err)
 				})
 			}
 			return nil
@@ -250,19 +268,19 @@ func (f *udpRemoteForwarder) run() {
 			n, err := f.localConn.Read(buffer)
 			if err != nil {
 				if tsshd.IsClosedError(err) {
-					debug("udp remote forwarding [%s] read from local closed: %v", f.fwdConfig, err)
+					debug("%s read from local closed: %v", f.fwdSpec, err)
 					return
 				}
-				warning("udp remote forwarding [%s] read from local failed: %v", f.fwdConfig, err)
+				warning("%s read from local failed: %v", f.fwdSpec, err)
 				return
 			}
 			f.lastActive.Store(time.Now().Unix())
 			if err := f.remoteConn.Write(buffer[:n]); err != nil {
 				if tsshd.IsClosedError(err) {
-					debug("udp remote forwarding [%s] write to remote closed: %v", f.fwdConfig, err)
+					debug("%s write to remote closed: %v", f.fwdSpec, err)
 					return
 				}
-				warning("udp remote forwarding [%s] write to remote failed: %v", f.fwdConfig, err)
+				warning("%s write to remote failed: %v", f.fwdSpec, err)
 				return
 			}
 		}
@@ -367,25 +385,27 @@ func (c *cleanupPacketConn) Close() error {
 	return err
 }
 
-func listenOnLocalUDP(gateway bool, addr *string, port, name string, unlinkUnix bool, bindMask int) (conns []net.PacketConn) {
+func listenOnLocalUDP(spec *forwardSpec, gateway bool, unlinkUnix bool, bindMask int) (conns []net.PacketConn) {
+	port := spec.bindPort
+
 	listen := func(network, address string) {
 		if unlinkUnix && network == "unixgram" {
 			if err := unlinkStaleUnixSocket(address); err != nil {
-				warning("%s unlink [%s] failed: %v", name, address, err)
+				warning("%s unlink [%s] failed: %v", spec, address, err)
 				return
 			}
 		}
 
 		conn, err := net.ListenPacket(network, address)
 		if err != nil {
-			warning("%s listen on local [%s] [%s] failed: %v", name, network, address, err)
+			warning("%s listen on local [%s] [%s] failed: %v", spec, network, address, err)
 			return
 		}
 
 		if network == "unixgram" {
 			mode := os.FileMode(0666) &^ os.FileMode(bindMask)
 			if err := os.Chmod(address, mode); err != nil {
-				warning("%s chmod unix socket [%s] to %#o failed: %v", name, address, mode, err)
+				warning("%s chmod unix socket [%s] to %#o failed: %v", spec, address, mode, err)
 				_ = conn.Close()
 				_ = os.Remove(address)
 				return
@@ -393,111 +413,131 @@ func listenOnLocalUDP(gateway bool, addr *string, port, name string, unlinkUnix 
 			conn = &cleanupPacketConn{conn, newFileUnlinker(address, conn)}
 		}
 
-		debug("%s listen on local [%s] [%s] success", name, network, address)
+		if port == 0 {
+			port = getPortFromAddr(conn)
+			if enableDebugLogging && port != 0 {
+				if prefix, found := strings.CutSuffix(address, ":0"); found {
+					address = fmt.Sprintf("%s:%d", prefix, port)
+				}
+			}
+		}
+		debug("%s listen on local [%s] [%s] success", spec, network, address)
+
 		conns = append(conns, conn)
-		addOnCloseFunc(func() { _ = conn.Close() })
 	}
 
-	if addr == nil && gateway || addr != nil && (*addr == "" || *addr == "*") {
+	if port == -1 {
+		listen("unixgram", spec.bindAddr)
+		return
+	}
+
+	if spec.bindAddr == "" && gateway || spec.bindAddr == "*" {
 		listen("udp4", joinHostPort("0.0.0.0", port))
 		listen("udp6", joinHostPort("::", port))
 		return
 	}
 
-	if addr == nil {
+	if spec.bindAddr == "" {
 		listen("udp4", joinHostPort("127.0.0.1", port))
 		listen("udp6", joinHostPort("::1", port))
 		return
 	}
 
-	if strings.HasPrefix(*addr, "/") && port == "-1" {
-		listen("unixgram", *addr)
-		return
-	}
-
-	listen("udp", joinHostPort(*addr, port))
+	listen("udp", joinHostPort(spec.bindAddr, port))
 	return
 }
 
-func localForwardUDP(sshConn *sshConnection, f *forwardCfg, gateway bool, timeout time.Duration, unlinkUnix bool, bindMask int) {
+func localForwardUDP(client SshClient, args *sshArgs, spec *forwardSpec, gateway bool, timeout time.Duration, unlinkUnix bool, bindMask int) []net.PacketConn {
 	var remoteNet, remoteAddr string
-	if f.destPort == -1 && strings.HasPrefix(f.destHost, "/") {
+	if spec.destPort == -1 && strings.HasPrefix(spec.destAddr, "/") {
 		remoteNet = "unixgram"
-		remoteAddr = f.destHost
+		remoteAddr = spec.destAddr
 	} else {
 		remoteNet = "udp"
-		remoteAddr = joinHostPort(f.destHost, strconv.Itoa(f.destPort))
+		remoteAddr = joinHostPort(spec.destAddr, spec.destPort)
 	}
 
-	name := fmt.Sprintf("local forwarding [%v]", f)
-	for _, conn := range listenOnLocalUDP(gateway, f.bindAddr, strconv.Itoa(f.bindPort), name, unlinkUnix, bindMask) {
+	listeners := listenOnLocalUDP(spec, gateway, unlinkUnix, bindMask)
+	for _, conn := range listeners {
 		forwarder := &udpLocalForwarder{
-			client:      sshConn.client,
+			client:      client,
 			timeout:     timeout,
 			remoteNet:   remoteNet,
 			remoteAddr:  remoteAddr,
 			localConn:   conn,
-			fwdConfig:   f,
+			fwdSpec:     spec,
 			fwdSessions: make(map[string]*udpForwardSession),
 			lastWarn:    make(map[string]int64),
 		}
 		go forwarder.run()
-		udpForwarderCleanup(sshConn.param.args)
+		udpForwarderCleanup(args)
 	}
+	return listeners
 }
 
-func listenOnRemoteUDP(gateway bool, client SshClient, f *forwardCfg) (listeners []PacketListener) {
-	addr, port := f.bindAddr, strconv.Itoa(f.bindPort)
+func listenOnRemoteUDP(gateway bool, client SshClient, spec *forwardSpec) (listeners []PacketListener) {
+	port := spec.bindPort
+
 	listen := func(network, address string) {
 		listener, err := client.ListenUDP(network, address)
 		if err != nil {
 			if network == "udp6" {
-				debug("remote forwarding [%v] listen on remote [%s] [%s] failed: %v", f, network, address, err)
+				debug("%s listen on remote [%s] [%s] failed: %v", spec, network, address, err)
 			} else if reason := forwardDeniedReason(err, network); reason != "" {
-				warning("The remote forwarding [%v] was denied. %s", f, reason)
+				warning("%s was denied. %s", spec, reason)
 			} else {
-				warning("remote forwarding [%v] listen on remote [%s] [%s] failed: %v", f, network, address, err)
+				warning("%s listen on remote [%s] [%s] failed: %v", spec, network, address, err)
 			}
-		} else {
-			debug("remote forwarding [%v] listen on remote [%s] [%s] success", f, network, address)
-			listeners = append(listeners, listener)
-			addOnCloseFunc(func() { _ = listener.Close() })
+			return
 		}
+
+		if port == 0 {
+			port = getPortFromAddr(listener)
+			if enableDebugLogging && port != 0 {
+				if prefix, found := strings.CutSuffix(address, ":0"); found {
+					address = fmt.Sprintf("%s:%d", prefix, port)
+				}
+			}
+		}
+		debug("%s listen on remote [%s] [%s] success", spec, network, address)
+
+		listeners = append(listeners, listener)
 	}
 
-	if addr == nil && gateway || addr != nil && (*addr == "" || *addr == "*") {
+	if port == -1 {
+		listen("unixgram", spec.bindAddr)
+		return
+	}
+
+	if spec.bindAddr == "" && gateway || spec.bindAddr == "*" {
 		listen("udp4", joinHostPort("0.0.0.0", port))
 		listen("udp6", joinHostPort("::", port))
 		return
 	}
 
-	if addr == nil {
+	if spec.bindAddr == "" {
 		listen("udp4", joinHostPort("127.0.0.1", port))
 		listen("udp6", joinHostPort("::1", port))
 		return
 	}
 
-	if strings.HasPrefix(*addr, "/") && port == "-1" {
-		listen("unixgram", *addr)
-		return
-	}
-
-	listen("udp", joinHostPort(*addr, port))
+	listen("udp", joinHostPort(spec.bindAddr, port))
 	return
 }
 
-func remoteForwardUDP(sshConn *sshConnection, f *forwardCfg, gateway bool, timeout time.Duration) {
+func remoteForwardUDP(client SshClient, args *sshArgs, spec *forwardSpec, gateway bool, timeout time.Duration) []PacketListener {
 	var localNet, localAddr string
-	if f.destPort == -1 && strings.HasPrefix(f.destHost, "/") {
+	if spec.destPort == -1 && strings.HasPrefix(spec.destAddr, "/") {
 		localNet = "unixgram"
-		localAddr = f.destHost
+		localAddr = spec.destAddr
 	} else {
 		localNet = "udp"
-		localAddr = joinHostPort(f.destHost, strconv.Itoa(f.destPort))
+		localAddr = joinHostPort(spec.destAddr, spec.destPort)
 	}
 
-	for _, listener := range listenOnRemoteUDP(gateway, sshConn.client, f) {
-		udpForwarderCleanup(sshConn.param.args)
+	listeners := listenOnRemoteUDP(gateway, client, spec)
+	for _, listener := range listeners {
+		udpForwarderCleanup(args)
 
 		go func(listener PacketListener) {
 			defer func() { _ = listener.Close() }()
@@ -505,16 +545,16 @@ func remoteForwardUDP(sshConn *sshConnection, f *forwardCfg, gateway bool, timeo
 				remoteConn, err := listener.AcceptUDP()
 				if err != nil {
 					if tsshd.IsClosedError(err) {
-						debug("remote forwarding [%v] closed: %v", f, err)
+						debug("%s closed: %v", spec, err)
 						break
 					}
-					warning("remote forwarding [%v] accept failed: %v", f, err)
+					warning("%s accept failed: %v", spec, err)
 					break
 				}
 
 				localConn, err := dialUDP(localNet, localAddr, timeout)
 				if err != nil {
-					warning("remote forwarding [%v] dial [%s] [%s] failed: %v", f, localNet, localAddr, err)
+					warning("%s dial [%s] [%s] failed: %v", spec, localNet, localAddr, err)
 					_ = remoteConn.Close()
 					continue
 				}
@@ -522,12 +562,13 @@ func remoteForwardUDP(sshConn *sshConnection, f *forwardCfg, gateway bool, timeo
 				forwarder := &udpRemoteForwarder{
 					localConn:  localConn,
 					remoteConn: remoteConn,
-					fwdConfig:  f,
+					fwdSpec:    spec,
 				}
 				go forwarder.run()
 			}
 		}(listener)
 	}
+	return listeners
 }
 
 type unixgramConn struct {
@@ -541,6 +582,15 @@ func (c *unixgramConn) Close() error {
 }
 
 func dialUDP(network, address string, timeout time.Duration) (io.ReadWriteCloser, error) {
+	ctx := context.Background()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	dialer := &net.Dialer{}
+
 	if network == "unixgram" {
 		tmpFile, err := os.CreateTemp("", "tssh_unixgram_*.sock")
 		if err != nil {
@@ -555,28 +605,21 @@ func dialUDP(network, address string, timeout time.Duration) (io.ReadWriteCloser
 		}
 		laddr := &net.UnixAddr{Net: "unixgram", Name: localAddr}
 		raddr := &net.UnixAddr{Net: "unixgram", Name: address}
-		conn, err := net.DialUnix("unixgram", laddr, raddr)
+
+		conn, err := dialer.DialUnix(ctx, "unixgram", laddr, raddr)
 		if err != nil {
 			if _, err := os.Stat(localAddr); err == nil {
 				_ = os.Remove(localAddr)
 			}
 			return nil, err
 		}
+
 		return &unixgramConn{conn, newFileUnlinker(localAddr, conn)}, nil
 	}
 
-	var err error
-	var addr *net.UDPAddr
-	if timeout > 0 {
-		addr, err = doWithTimeout(func() (*net.UDPAddr, error) {
-			return net.ResolveUDPAddr(network, address)
-		}, timeout)
-	} else {
-		addr, err = net.ResolveUDPAddr(network, address)
-	}
+	conn, err := dialer.DialContext(ctx, network, address)
 	if err != nil {
 		return nil, err
 	}
-
-	return net.DialUDP(network, nil, addr)
+	return conn, nil
 }

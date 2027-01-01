@@ -29,15 +29,67 @@ import (
 	"io"
 	"os"
 	"runtime"
-	"strconv"
-	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
-var pauseOutput atomic.Bool
-var outputWaitGroup sync.WaitGroup
+// stdioForwarder copies data between local I/O endpoints and a session,
+// applying session-specific terminal and input handling.
+type stdioForwarder struct {
+	// localStdin, localStdout, and localStderr are the local I/O endpoints.
+	localStdin  io.Reader
+	localStdout io.Writer
+	localStderr io.Writer
+
+	// sessIO provides the session streams and terminal state.
+	sessIO *sessionIO
+
+	// requestTTY indicates whether the remote session uses a pty.
+	requestTTY bool
+
+	// fgRawCtrl manages foreground-aware stdin reads and local raw mode.
+	fgRawCtrl *foregroundRawController
+
+	// escapeChar and escapeTime configure the local tssh console escape sequence.
+	escapeChar byte
+	escapeTime time.Duration
+
+	// disableSuspend hides the Ctrl+Z action when the mux client cannot safely
+	// suspend and resume its local terminal.
+	disableSuspend bool
+
+	// allowDetach controls whether the console offers the detach action.
+	allowDetach bool
+
+	// forceExitFn terminates or detaches the owning session.
+	forceExitFn func(detach bool, cause string)
+
+	// logPrefix identifies this forwarding session in log messages.
+	logPrefix string
+
+	// isClosed reports whether the owning session has already closed.
+	isClosed func() bool
+
+	// outputMu protects terminal output from concurrent console rendering.
+	outputMu sync.RWMutex
+
+	inputWG  sync.WaitGroup
+	outputWG sync.WaitGroup
+}
+
+// waitInput waits for the session's stdin forwarding to complete.
+func (f *stdioForwarder) waitInput() {
+	if f != nil {
+		f.inputWG.Wait()
+	}
+}
+
+// waitOutput waits for the session's stdout and stderr forwarding to complete.
+func (f *stdioForwarder) waitOutput() {
+	if f != nil {
+		f.outputWG.Wait()
+	}
+}
 
 func writeAll(dst io.Writer, data []byte) error {
 	m := 0
@@ -55,13 +107,14 @@ func writeAll(dst io.Writer, data []byte) error {
 	return nil
 }
 
-func forwardInput(reader io.Reader, writer io.WriteCloser, win bool, escapeChar byte, escapeTime time.Duration, sshConn *sshConnection) {
+func (f *stdioForwarder) forwardInput(win bool) {
+	writer := f.sessIO.serverIn
 	defer func() {
 		_ = writer.Close()
-		debug("ssh session stdin forward completed")
+		debug("%s stdin forward completed", f.logPrefix)
 	}()
 
-	if sshConn.param.args.NoStdin {
+	if f.localStdin == nil {
 		return
 	}
 
@@ -70,8 +123,9 @@ func forwardInput(reader io.Reader, writer io.WriteCloser, win bool, escapeChar 
 	var enterPressedTime time.Time
 
 	buffer := make([]byte, 32*1024)
+
 	for {
-		n, err := reader.Read(buffer)
+		n, err := f.localStdin.Read(buffer)
 		if n > 0 {
 			foregroundEIO = false
 			if enableDebugLogging {
@@ -81,14 +135,14 @@ func forwardInput(reader io.Reader, writer io.WriteCloser, win bool, escapeChar 
 				}
 			}
 
-			if escapeTime > 0 { // enter tssh console ?
+			if f.escapeTime > 0 { // enter tssh console ?
 				if n == 1 && buffer[0] == '\r' {
 					enterPressedFlag = true
 					enterPressedTime = time.Now()
-				} else if enterPressedFlag && n == 1 && buffer[0] == escapeChar && time.Since(enterPressedTime) <= escapeTime {
-					pauseOutput.Store(true)
-					runConsole(escapeChar, writer, sshConn)
-					pauseOutput.Store(false)
+				} else if enterPressedFlag && n == 1 && buffer[0] == f.escapeChar && time.Since(enterPressedTime) <= f.escapeTime {
+					f.outputMu.Lock()
+					f.runConsole()
+					f.outputMu.Unlock()
 					continue
 				} else {
 					enterPressedFlag = false
@@ -96,18 +150,18 @@ func forwardInput(reader io.Reader, writer io.WriteCloser, win bool, escapeChar 
 			}
 
 			buf := buffer[:n]
-			if win && !sshConn.tty {
+			if win && !f.requestTTY {
 				buf = bytes.ReplaceAll(buf, []byte("\r\n"), []byte("\n"))
 			}
 			if err := writeAll(writer, buf); err != nil {
-				if !sshConn.closed.Load() {
+				if f.isClosed == nil || !f.isClosed() {
 					warning("wrap input write failed: %v", err)
 				}
 				return
 			}
 		}
 		if err == io.EOF {
-			if win && isTerminal && sshConn.tty {
+			if win && f.sessIO.stdinIsTerminal && f.requestTTY {
 				_, _ = writer.Write([]byte{0x1A})  // ctrl + z
 				time.Sleep(100 * time.Millisecond) // give it a break just in case of real EOF
 				continue
@@ -115,12 +169,12 @@ func forwardInput(reader io.Reader, writer io.WriteCloser, win bool, escapeChar 
 			return
 		}
 		if err != nil {
-			if sshConn.terminal != nil && isBackgroundReadError(err) {
-				debug("stdin read failed with EIO; checking foreground state: %v", err)
+			if f.fgRawCtrl != nil && isBackgroundReadError(err) {
+				debug("stdin read failed with EIO; checking foreground status: %v", err)
 
-				waited, waitErr := sshConn.terminal.waitUntilForeground()
+				waited, waitErr := f.fgRawCtrl.waitUntilFgReady()
 				if waitErr != nil {
-					warning("wait for foreground failed: %v", waitErr)
+					warning("wait for foreground recovery failed: %v", waitErr)
 					return
 				}
 
@@ -129,7 +183,7 @@ func forwardInput(reader io.Reader, writer io.WriteCloser, win bool, escapeChar 
 					// Allow one retry in case the background read error raced
 					// with the transition back to the foreground.
 					if foregroundEIO {
-						warning("stdin read failed with EIO while in foreground: %v", err)
+						warning("stdin read failed with EIO while already in the foreground: %v", err)
 						return
 					}
 
@@ -139,7 +193,7 @@ func forwardInput(reader io.Reader, writer io.WriteCloser, win bool, escapeChar 
 					// The process was confirmed to be in the background, or
 					// recovery required waiting for the foreground monitor.
 					foregroundEIO = false
-					debug("process returned to foreground after waiting")
+					debug("stdin forwarding resumed after foreground recovery")
 				}
 
 				continue
@@ -149,115 +203,119 @@ func forwardInput(reader io.Reader, writer io.WriteCloser, win bool, escapeChar 
 	}
 }
 
-func forwardOutput(reader io.Reader, writer io.WriteCloser, win, tty bool) {
+func (f *stdioForwarder) forwardOutput(reader io.Reader, writer io.Writer, win bool) {
 	// Don't close os.Stdout and os.Stderr here.
 	// There may be some debugging message that needs to be output.
 	// The process is about to exit, so let the operating system close os.Stdout and os.Stderr.
+
+	defer func() {
+		if cr, ok := reader.(interface{ CloseRead() error }); ok {
+			_ = cr.CloseRead()
+		}
+	}()
+
+	if writer == nil {
+		return
+	}
+
 	buffer := make([]byte, 32*1024)
 	for {
 		n, err := reader.Read(buffer)
-		for pauseOutput.Load() {
-			time.Sleep(10 * time.Millisecond)
-		}
+
 		if n > 0 {
 			buf := buffer[:n]
-			if win && !tty {
+			if win && !f.requestTTY {
 				buf = bytes.ReplaceAll(buf, []byte("\n"), []byte("\r\n"))
 			}
+
+			f.outputMu.RLock()
 			if err := writeAll(writer, buf); err != nil {
+				f.outputMu.RUnlock()
 				warning("wrap output write failed: %v", err)
 				return
 			}
+			f.outputMu.RUnlock()
 		}
+
 		if err != nil {
 			return
 		}
 	}
 }
 
-func wrapStdIO(serverIn io.WriteCloser, serverOut, serverErr io.Reader, escapeChar byte, escapeTime time.Duration, sshConn *sshConnection) {
+func (f *stdioForwarder) forwardStdio() {
 	win := runtime.GOOS == "windows"
-	if serverIn != nil {
-		go forwardInput(os.Stdin, serverIn, win && isTerminalFd(os.Stdin.Fd()), escapeChar, escapeTime, sshConn)
-	}
 
-	if serverOut != nil {
-		outputWaitGroup.Go(func() {
-			forwardOutput(serverOut, os.Stdout, win && isTerminalFd(os.Stdout.Fd()), sshConn.tty)
-			debug("ssh session stdout forward completed")
+	if f.sessIO.serverIn != nil {
+		f.inputWG.Go(func() {
+			f.forwardInput(win && isTerminalStream(f.localStdin))
 		})
 	}
-	if serverErr != nil {
-		outputWaitGroup.Go(func() {
-			beginTime := time.Now()
-			forwardOutput(serverErr, os.Stderr, win && isTerminalFd(os.Stderr.Fd()), sshConn.tty)
-			if enableDebugLogging {
-				debug("ssh session stderr forward completed")
-				if tmuxDebugPaneID == "" && time.Since(beginTime) < 3*time.Second {
-					// debug log output may obscure the prompt, attempt to force a screen refresh
-					_ = sshConn.session.RedrawScreen(true)
-				}
-			}
+
+	if f.sessIO.serverOut != nil {
+		f.outputWG.Go(func() {
+			f.forwardOutput(f.sessIO.serverOut, f.localStdout, win && isTerminalStream(f.localStdout))
+			debug("%s stdout forward completed", f.logPrefix)
+		})
+	}
+
+	if f.sessIO.serverErr != nil {
+		f.outputWG.Go(func() {
+			f.forwardOutput(f.sessIO.serverErr, f.localStderr, win && isTerminalStream(f.localStderr))
+			debug("%s stderr forward completed", f.logPrefix)
 		})
 	}
 }
 
-func getEscapeConfig(args *sshArgs) (byte, time.Duration) {
-	consoleEscapeTime := time.Second
-	if t := getExOptionConfig(args, "ConsoleEscapeTime"); t != "" {
-		v, err := strconv.ParseUint(t, 10, 32)
-		if err != nil {
-			warning("ConsoleEscapeTime [%s] is invalid: %v", t, err)
-		} else {
-			consoleEscapeTime = time.Duration(v) * time.Second
-		}
-	}
-
-	escapeChar := byte('~')
-	if escCh := getOptionConfig(args, "EscapeChar"); escCh != "" {
-		if strings.EqualFold(escCh, "none") {
-			consoleEscapeTime = 0
-		} else if len(escCh) == 2 && escCh[0] == '^' {
-			b := escCh[1]
-			switch b {
-			case 'z', 'Z', 'c', 'C':
-				warning("EscapeChar [%s] conflicts with other shortcuts", escCh)
-			default:
-				if b >= 'a' && b <= 'z' {
-					escapeChar = b - 'a' + 1
-				} else if b >= 'A' && b <= 'Z' {
-					escapeChar = b - 'A' + 1
-				} else {
-					warning("EscapeChar [%s] is not a valid letter following ^", escCh)
-				}
-			}
-		} else if len(escCh) == 1 {
-			b := escCh[0]
-			switch b {
-			case 'j', 'k', 'q', '.', 'B', 'C', 'R', 'V', 'v', '#', '&', '?', 'd':
-				warning("EscapeChar [%s] conflicts with other shortcuts", escCh)
-			default:
-				if b <= ' ' || b > '~' {
-					warning("EscapeChar [%s] is not a valid visible character", escCh)
-				} else {
-					escapeChar = b
-				}
-			}
-		} else {
-			warning("EscapeChar [%s] is not a single character or ‘^’ followed by a letter", escCh)
-		}
-	}
-
-	return escapeChar, consoleEscapeTime
+// isTerminalStream reports whether stream is backed by a terminal file descriptor.
+func isTerminalStream(stream any) bool {
+	file, ok := stream.(interface{ Fd() uintptr })
+	return ok && isTerminalFd(file.Fd())
 }
 
-func forwardStdio(sshConn *sshConnection) {
-	// not terminal or not tty
-	if !isTerminal || !sshConn.tty {
-		wrapStdIO(sshConn.serverIn, sshConn.serverOut, sshConn.serverErr, 0, 0, sshConn)
-		return
+// forwardSessionStdio starts forwarding local standard I/O for the session.
+func forwardSessionStdio(sshConn *sshConnection) *stdioForwarder {
+	param := sshConn.param
+	args := param.args
+
+	escapeChar, escapeTime := getEscapeConfig(param)
+
+	var stdin io.Reader = os.Stdin
+	if args.NoStdin {
+		stdin = nil
 	}
 
-	escapeChar, consoleEscapeTime := getEscapeConfig(sshConn.param.args)
-	wrapStdIO(sshConn.serverIn, sshConn.serverOut, sshConn.serverErr, escapeChar, consoleEscapeTime, sshConn)
+	f := &stdioForwarder{
+		localStdin:  stdin,
+		localStdout: os.Stdout,
+		localStderr: os.Stderr,
+
+		sessIO:     sshConn.io,
+		requestTTY: param.requestTTY,
+		fgRawCtrl:  sshConn.fgRawCtrl,
+
+		escapeChar: escapeChar,
+		escapeTime: escapeTime,
+
+		allowDetach: param.attachMode,
+
+		forceExitFn: func(detach bool, cause string) {
+			if detach {
+				sshConn.forceExit(kExitCodeUdpDetach, cause)
+			} else {
+				wantExit.Store(true)
+				sshConn.forceExit(kExitCodeConsoleKill, cause)
+			}
+		},
+
+		isClosed: func() bool {
+			return sshConn.closed.Load()
+		},
+
+		logPrefix: "ssh session",
+	}
+
+	f.forwardStdio()
+
+	return f
 }

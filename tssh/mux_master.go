@@ -38,32 +38,30 @@ import (
 	"time"
 )
 
-// muxMaster is a native multiplexing master: it listens on the ControlPath unix socket
-// and serves OpenSSH mux protocol clients on top of one SshClient (the UDP client).
+// muxMaster is the tssh control master. It listens on the ControlPath Unix
+// socket and speaks the OpenSSH mux protocol to tssh and OpenSSH clients,
+// allowing them to share a single upstream connection.
 type muxMaster struct {
-	socket    string
-	listener  net.Listener
-	client    SshClient
-	param     *sshParam
-	sshConn   atomic.Pointer[sshConnection]
-	terminate func() // the action of a MUX_C_TERMINATE request, set before serving
+	socket     string
+	serverInfo muxTsshInfo
+	listener   net.Listener
+	client     SshClient
+	param      *sshParam
+	fwdMgr     *forwardManager
+	sshConn    atomic.Pointer[sshConnection]
+	terminate  func() // the action of a MUX_C_TERMINATE request, set before serving
 
-	connMu   sync.Mutex
-	connCond *sync.Cond
-	conns    map[*muxProxyConn]struct{}
+	connMu     sync.Mutex
+	connCond   *sync.Cond
+	ctrlConns  map[*net.UnixConn]struct{}
+	proxyConns map[*muxProxyConn]struct{}
 
 	passengerSeq atomic.Uint32
 	passengers   map[uint32]*muxPassenger
 	stdioFwds    map[uint32]*muxStdioForward
 
-	// persistCh wakes persist when a client left, the socket stopped listening or the master closed
+	// persistCh wakes persist when a client leaves, the socket stops listening, or the control master closes.
 	persistCh chan struct{}
-
-	fwdMu    sync.Mutex
-	forwards map[string][]net.Listener
-
-	agentOnce      sync.Once
-	agentForwarded bool
 
 	listening atomic.Bool
 	closed    atomic.Bool
@@ -79,42 +77,53 @@ var muxMastersMu sync.Mutex
 var muxMasters []*muxMaster
 
 // startMuxMaster creates the control socket and starts serving mux clients.
-func startMuxMaster(param *sshParam, client SshClient, socket string) (*muxMaster, error) {
-	return startMuxMasterWithTerminate(param, client, socket, nil)
+func startMuxMaster(param *sshParam, client SshClient, fwdMgr *forwardManager) (*muxMaster, error) {
+	return startMuxMasterWithTerminate(param, client, fwdMgr, nil)
 }
 
 // startMuxMasterWithTerminate is startMuxMaster with a custom MUX_C_TERMINATE action;
 // nil exits the process. Tests pass a hook.
-func startMuxMasterWithTerminate(param *sshParam, client SshClient, socket string, terminate func()) (*muxMaster, error) {
-	listener, err := net.Listen("unix", socket)
+func startMuxMasterWithTerminate(param *sshParam, client SshClient, fwdMgr *forwardManager, terminate func()) (*muxMaster, error) {
+	listener, err := net.Listen("unix", param.ctrlSocket)
 	if err != nil {
-		if len(socket) >= kMaxUnixSocketPath {
+		if len(param.ctrlSocket) >= kMaxUnixSocketPath {
 			return nil, fmt.Errorf("listen on control socket [%s] failed: %v (ControlPath too long, max %d bytes)",
-				socket, err, kMaxUnixSocketPath-1)
+				param.ctrlSocket, err, kMaxUnixSocketPath-1)
 		}
-		return nil, fmt.Errorf("listen on control socket [%s] failed: %v", socket, err)
+		return nil, fmt.Errorf("listen on control socket [%s] failed: %v", param.ctrlSocket, err)
 	}
-	if err := os.Chmod(socket, 0600); err != nil {
+	if err := os.Chmod(param.ctrlSocket, 0600); err != nil {
 		_ = listener.Close()
-		_ = os.Remove(socket)
-		return nil, fmt.Errorf("chmod on control socket [%s] failed: %v", socket, err)
+		_ = os.Remove(param.ctrlSocket)
+		return nil, fmt.Errorf("chmod on control socket [%s] failed: %v", param.ctrlSocket, err)
+	}
+
+	transport := kMuxTsshTransportTCP
+	if param.udpTransport {
+		transport = kMuxTsshTransportUDP
 	}
 
 	m := &muxMaster{
-		socket:      socket,
+		socket: param.ctrlSocket,
+		serverInfo: muxTsshInfo{
+			Version:   kMuxTsshProtocolVersion,
+			Transport: transport,
+		},
 		listener:    listener,
 		client:      client,
 		param:       param,
-		conns:       make(map[*muxProxyConn]struct{}),
+		fwdMgr:      fwdMgr,
+		proxyConns:  make(map[*muxProxyConn]struct{}),
+		ctrlConns:   make(map[*net.UnixConn]struct{}),
 		passengers:  make(map[uint32]*muxPassenger),
 		stdioFwds:   make(map[uint32]*muxStdioForward),
-		forwards:    make(map[string][]net.Listener),
 		persistCh:   make(chan struct{}, 1),
 		done:        make(chan struct{}),
-		sockCleanup: newFileUnlinker(socket, listener),
+		sockCleanup: newFileUnlinker(param.ctrlSocket, listener),
 		terminate:   terminate,
 	}
 	m.connCond = sync.NewCond(&m.connMu)
+
 	m.listening.Store(true)
 	if m.terminate == nil {
 		m.terminate = m.terminateProcess
@@ -124,16 +133,18 @@ func startMuxMasterWithTerminate(param *sshParam, client SshClient, socket strin
 	muxMasters = append(muxMasters, m)
 	muxMastersMu.Unlock()
 
-	addOnCloseFunc(m.close)
-	addOnExitFunc(func() { _, _ = m.sockCleanup() })
+	addOnExitFunc(func() {
+		m.Close()
+		_, _ = m.sockCleanup()
+	})
 
 	go m.serve()
 	go m.watchWindowChanges()
-	debug("control master listening on [%s] for [%s]", socket, param.args.Destination)
+	debug("control master: listening on [%s] for [%s]", param.ctrlSocket, param.args.Destination)
 	return m, nil
 }
 
-// terminateProcess exits the master process after a MUX_C_TERMINATE request.
+// terminateProcess exits the control master process after a MUX_C_TERMINATE request.
 func (m *muxMaster) terminateProcess() {
 	// When any hop exits, the entire link becomes unusable, meaning all hops must exit together.
 	// In UDP mode, we must explicitly force the last-hop UDP connection to exit;
@@ -151,12 +162,12 @@ func (m *muxMaster) terminateProcess() {
 		sshConn.forceExit(kExitCodeMasterExit, "control master terminated by control command")
 		return
 	}
-	warning("should not reach here, possible bug, control master has no ssh connection")
+	warning("control master: unexpected state: no SSH connection is available")
 	wantExit.Store(true)
 	_ = m.client.Close()
 }
 
-// setMuxMastersConnection gives the masters of this process the ssh connection to exit through.
+// setMuxMastersConnection sets the SSH connection used by the control masters in this process.
 func setMuxMastersConnection(sshConn *sshConnection) {
 	muxMastersMu.Lock()
 	defer muxMastersMu.Unlock()
@@ -165,12 +176,47 @@ func setMuxMastersConnection(sshConn *sshConnection) {
 	}
 }
 
+type peerCredentials struct {
+	pid int
+	uid uint32
+	gid uint32
+}
+
+func getPeerCredentials(conn *net.UnixConn) (peerCredentials, bool, error) {
+	if conn == nil {
+		return peerCredentials{}, true, fmt.Errorf("unix connection is nil")
+	}
+
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return peerCredentials{}, true, fmt.Errorf("get unix socket fd failed: %w", err)
+	}
+
+	var cred peerCredentials
+	var credErr error
+
+	// Assume peer credentials are supported unless the platform says otherwise.
+	supported := true
+
+	if err := raw.Control(func(fd uintptr) {
+		cred, supported, credErr = readPeerCredentials(int(fd))
+	}); err != nil {
+		return peerCredentials{}, supported, fmt.Errorf("access unix socket fd failed: %w", err)
+	}
+
+	if credErr != nil {
+		return peerCredentials{}, supported, fmt.Errorf("get peer credentials failed: %w", credErr)
+	}
+
+	return cred, supported, nil
+}
+
 func (m *muxMaster) serve() {
 	for {
 		conn, err := m.listener.Accept()
 		if err != nil {
 			if m.listening.Load() && !m.closed.Load() && !errors.Is(err, net.ErrClosed) {
-				warning("control master accept failed: %v", err)
+				warning("control master: accept failed: %v", err)
 			}
 			return
 		}
@@ -179,31 +225,59 @@ func (m *muxMaster) serve() {
 }
 
 func (m *muxMaster) handleConn(conn net.Conn) {
-	_ = conn.SetDeadline(time.Now().Add(kMuxHandshakeTimeout))
-	if err := muxServerHello(conn); err != nil {
-		debug("control master handshake failed: %v", err)
-		_ = conn.Close()
+	defer func() { _ = conn.Close() }()
+
+	unixConn, ok := conn.(*net.UnixConn)
+	if !ok {
+		debug("control master: reject non-unix connection")
 		return
 	}
+
+	cred, supported, err := getPeerCredentials(unixConn)
+	if err != nil {
+		if supported {
+			debug("control master: rejecting mux client: %v", err)
+			return
+		}
+		debug("control master: relying on unix socket permissions: %v", err)
+	} else {
+		uid := os.Getuid()
+		if cred.uid != 0 && cred.uid != uint32(uid) {
+			debug("control master: reject mux client: peer euid %d != uid %d", cred.uid, uid)
+			return
+		}
+		debug("control master: accepted mux client: pid=%d, uid=%d, gid=%d", cred.pid, cred.uid, cred.gid)
+	}
+
+	clientInfo, err := muxServerHello(conn, &m.serverInfo)
+	if err != nil {
+		debug("control master: handshake failed: %v", err)
+		return
+	}
+
+	if !m.addControlConn(unixConn) {
+		return
+	}
+	defer m.removeControlConn(unixConn)
+
 	writer := &muxPacketWriter{w: conn}
 	for {
 		msgType, body, err := muxReadMessage(conn)
 		if err != nil {
-			_ = conn.Close()
 			return
 		}
 		rid, ok := muxReadUint32(&body)
 		if !ok {
-			_ = conn.Close()
 			return
 		}
+
 		switch msgType {
 		case kMuxCAliveCheck:
 			err = writer.writeMuxMessage(kMuxSAlive, rid, uint32(os.Getpid()))
 		case kMuxCTerminate:
 			_ = writer.writeMuxMessage(kMuxSOk, rid)
 			_ = conn.Close()
-			debug("control master received terminate request")
+			debug("control master: received terminate request")
 			m.terminate()
 			return
 		case kMuxCStopListening:
@@ -211,26 +285,14 @@ func (m *muxMaster) handleConn(conn net.Conn) {
 			err = writer.writeMuxMessage(kMuxSOk, rid)
 		case kMuxCProxy:
 			if err := writer.writeMuxMessage(kMuxSProxy, rid); err != nil {
-				_ = conn.Close()
 				return
 			}
-			_ = conn.SetDeadline(time.Time{})
-			m.serveProxy(conn)
+			m.serveProxy(unixConn)
 			return
 		case kMuxCNewSession:
-			unixConn, ok := conn.(*net.UnixConn)
-			if !ok {
-				err = writer.writeMuxMessage(kMuxSFailure, rid, "passenger mode requires a unix socket")
-				break
-			}
-			m.handleNewSession(unixConn, writer, rid, body)
+			m.handleNewSession(unixConn, clientInfo, writer, cred.pid, rid, body)
 			return
 		case kMuxCNewStdioFwd:
-			unixConn, ok := conn.(*net.UnixConn)
-			if !ok {
-				err = writer.writeMuxMessage(kMuxSFailure, rid, "stdio forwarding requires a unix socket")
-				break
-			}
 			m.handleStdioForward(unixConn, writer, rid, body)
 			return
 		case kMuxCOpenFwd:
@@ -240,40 +302,71 @@ func (m *muxMaster) handleConn(conn net.Conn) {
 		default:
 			err = writer.writeMuxMessage(kMuxSFailure, rid, fmt.Sprintf("unsupported mux request type 0x%08x", msgType))
 		}
+
 		if err != nil {
-			_ = conn.Close()
 			return
 		}
 	}
 }
 
-func (m *muxMaster) serveProxy(conn net.Conn) {
-	var pc *muxProxyConn
-	pc = newMuxProxyConn(conn, m.client, func() { m.removeConn(pc) })
+func (m *muxMaster) addControlConn(conn *net.UnixConn) bool {
+	m.connMu.Lock()
+	defer m.connMu.Unlock()
+
+	if m.closed.Load() {
+		return false
+	}
+
+	m.ctrlConns[conn] = struct{}{}
+	return true
+}
+
+func (m *muxMaster) removeControlConn(conn *net.UnixConn) {
+	m.connMu.Lock()
+	if _, exists := m.ctrlConns[conn]; exists {
+		delete(m.ctrlConns, conn)
+		m.notifyClientsChanged()
+	}
+	m.connMu.Unlock()
+}
+
+func (m *muxMaster) serveProxy(conn *net.UnixConn) {
+	var proxyConn *muxProxyConn
+	proxyConn = newMuxProxyConn(conn, m.client, m, func() { m.removeProxyConn(proxyConn) })
 	m.connMu.Lock()
 	if m.closed.Load() {
 		m.connMu.Unlock()
-		_ = conn.Close()
 		return
 	}
-	m.conns[pc] = struct{}{}
+
+	m.proxyConns[proxyConn] = struct{}{}
+	delete(m.ctrlConns, conn)
 	m.connMu.Unlock()
-	debug("control master accepted a proxy client")
-	pc.serve()
-	debug("control master proxy client disconnected")
+
+	debug("control master: accepted a proxy client")
+	proxyConn.serve()
+	debug("control master: proxy client disconnected")
 }
 
-func (m *muxMaster) removeConn(pc *muxProxyConn) {
+func (m *muxMaster) removeProxyConn(conn *muxProxyConn) {
 	m.connMu.Lock()
-	delete(m.conns, pc)
+	delete(m.proxyConns, conn)
 	m.notifyClientsChanged()
 	m.connMu.Unlock()
 }
 
-func (m *muxMaster) addPassenger(p *muxPassenger) {
+func (m *muxMaster) addPassenger(p *muxPassenger, conn *net.UnixConn) bool {
 	m.connMu.Lock()
+	defer m.connMu.Unlock()
+
+	if m.closed.Load() {
+		return false
+	}
+
 	m.passengers[p.id] = p
-	m.connMu.Unlock()
+	delete(m.ctrlConns, conn)
+
+	return true
 }
 
 func (m *muxMaster) removePassenger(p *muxPassenger) {
@@ -283,10 +376,18 @@ func (m *muxMaster) removePassenger(p *muxPassenger) {
 	m.connMu.Unlock()
 }
 
-func (m *muxMaster) addStdioForward(f *muxStdioForward) {
+func (m *muxMaster) addStdioForward(fwd *muxStdioForward, conn *net.UnixConn) bool {
 	m.connMu.Lock()
-	m.stdioFwds[f.id] = f
-	m.connMu.Unlock()
+	defer m.connMu.Unlock()
+
+	if m.closed.Load() {
+		return false
+	}
+
+	m.stdioFwds[fwd.id] = fwd
+	delete(m.ctrlConns, conn)
+
+	return true
 }
 
 func (m *muxMaster) removeStdioForward(f *muxStdioForward) {
@@ -296,13 +397,13 @@ func (m *muxMaster) removeStdioForward(f *muxStdioForward) {
 	m.connMu.Unlock()
 }
 
-// notifyClientsChanged wakes waitClients and persist after a client left or the master closed.
+// notifyClientsChanged wakes waitClients and persist after a client leaves or the control master closes.
 func (m *muxMaster) notifyClientsChanged() {
 	m.connCond.Broadcast()
 	m.wakePersist()
 }
 
-// wakePersist makes persist re-check whether the master can exit.
+// wakePersist makes persist re-check whether the control master can exit.
 func (m *muxMaster) wakePersist() {
 	select {
 	case m.persistCh <- struct{}{}:
@@ -310,10 +411,10 @@ func (m *muxMaster) wakePersist() {
 	}
 }
 
-// clientCountLocked returns the number of connected proxy, passenger and stdio forward
-// clients; connMu must be held.
+// clientCountLocked returns the number of connected control, proxy, passenger
+// and stdio forward clients; connMu must be held.
 func (m *muxMaster) clientCountLocked() int {
-	return len(m.conns) + len(m.passengers) + len(m.stdioFwds)
+	return len(m.ctrlConns) + len(m.proxyConns) + len(m.passengers) + len(m.stdioFwds)
 }
 
 // clientCount returns the number of connected proxy, passenger and stdio forward clients.
@@ -323,24 +424,27 @@ func (m *muxMaster) clientCount() int {
 	return m.clientCountLocked()
 }
 
-// watchWindowChanges propagates terminal size changes to the passengers. A passenger
-// client relays its SIGWINCH to the master process, so the sizes are re-read on every signal.
+// watchWindowChanges propagates terminal size changes to the passengers. Passenger clients
+// relay SIGWINCH to the control master, which re-reads terminal sizes on each signal.
 func (m *muxMaster) watchWindowChanges() {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGWINCH)
 	defer signal.Stop(ch)
+
 	for {
 		select {
 		case <-ch:
 		case <-m.done:
 			return
 		}
+
 		m.connMu.Lock()
 		passengers := make([]*muxPassenger, 0, len(m.passengers))
 		for _, p := range m.passengers {
 			passengers = append(passengers, p)
 		}
 		m.connMu.Unlock()
+
 		for _, p := range passengers {
 			p.checkWindowChange()
 		}
@@ -352,22 +456,28 @@ func (m *muxMaster) stopListening() {
 	if !m.listening.CompareAndSwap(true, false) {
 		return
 	}
+
 	_, _ = m.sockCleanup()
 	m.wakePersist()
-	debug("control master stopped listening on [%s]", m.socket)
+	debug("control master: stopped listening on [%s]", m.socket)
 }
 
-// close stops listening and disconnects every client.
-func (m *muxMaster) close() {
+// Close stops listening and disconnects every client.
+func (m *muxMaster) Close() {
 	if !m.closed.CompareAndSwap(false, true) {
 		return
 	}
 	m.stopListening()
 	close(m.done)
+
 	m.connMu.Lock()
-	conns := make([]*muxProxyConn, 0, len(m.conns))
-	for pc := range m.conns {
-		conns = append(conns, pc)
+	ctrlConns := make([]*net.UnixConn, 0, len(m.ctrlConns))
+	for c := range m.ctrlConns {
+		ctrlConns = append(ctrlConns, c)
+	}
+	proxyConns := make([]*muxProxyConn, 0, len(m.proxyConns))
+	for c := range m.proxyConns {
+		proxyConns = append(proxyConns, c)
 	}
 	passengers := make([]*muxPassenger, 0, len(m.passengers))
 	for _, p := range m.passengers {
@@ -379,19 +489,25 @@ func (m *muxMaster) close() {
 	}
 	m.notifyClientsChanged()
 	m.connMu.Unlock()
-	for _, pc := range conns {
-		pc.close()
+
+	for _, c := range ctrlConns {
+		_ = c.Close()
+	}
+	for _, c := range proxyConns {
+		c.Close()
 	}
 	for _, p := range passengers {
-		p.close()
+		p.closePassenger()
 	}
 	for _, f := range stdioFwds {
-		f.close()
+		f.Close()
 	}
-	m.closeForwards()
+	if m.fwdMgr != nil {
+		m.fwdMgr.CloseAll()
+	}
 }
 
-// waitClients blocks until no client is connected or the master is closed.
+// waitClients blocks until no client is connected or the control master is closed.
 func (m *muxMaster) waitClients() {
 	m.connMu.Lock()
 	defer m.connMu.Unlock()
@@ -400,11 +516,12 @@ func (m *muxMaster) waitClients() {
 	}
 }
 
-// muxMastersClientCount returns the number of clients connected to all masters of this process.
+// muxMastersClientCount returns the number of clients connected to all control masters in this process.
 func muxMastersClientCount() int {
 	muxMastersMu.Lock()
 	masters := append([]*muxMaster(nil), muxMasters...)
 	muxMastersMu.Unlock()
+
 	count := 0
 	for _, m := range masters {
 		count += m.clientCount()
@@ -417,12 +534,13 @@ func waitMuxMastersIdle() {
 	muxMastersMu.Lock()
 	masters := append([]*muxMaster(nil), muxMasters...)
 	muxMastersMu.Unlock()
+
 	for _, m := range masters {
 		m.waitClients()
 	}
 }
 
-// waitMuxMasterClients keeps the master process alive after its own session ended
+// waitMuxMasterClients keeps the control master process alive after its own session ends
 // until every multiplexed client has disconnected (Ctrl+C still forces the exit).
 func waitMuxMasterClients(sshConn *sshConnection) {
 	if sshConn.exited.Load() {
@@ -432,6 +550,7 @@ func waitMuxMasterClients(sshConn *sshConnection) {
 	if count == 0 {
 		return
 	}
+
 	warning("control master: %d multiplexed client(s) still connected, waiting for them to exit (press Ctrl+C to force exit)", count)
 	waitMuxMastersIdle()
 	debug("control master: all multiplexed clients exited")
@@ -442,6 +561,7 @@ func removeStaleMuxSocket(socket string) bool {
 	if !isFileExist(socket) {
 		return false
 	}
+
 	unlinker := newFileUnlinker(socket, nil)
 	conn, err := net.DialTimeout("unix", socket, 500*time.Millisecond)
 	if err == nil {
@@ -454,6 +574,7 @@ func removeStaleMuxSocket(socket string) bool {
 	if removed, _ := unlinker(); !removed {
 		return false
 	}
+
 	debug("removed stale control socket [%s]", socket)
 	return true
 }

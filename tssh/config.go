@@ -342,7 +342,7 @@ func showTsshConfig() {
 	}
 }
 
-func initUserConfig(configFile string) (err error) {
+func initUserConfig(configFile, exConfigFile string) (err error) {
 	userConfig = &tsshConfig{}
 	userHomeDir, err = os.UserHomeDir()
 	if err != nil {
@@ -357,6 +357,9 @@ func initUserConfig(configFile string) (err error) {
 
 	if configFile != "" {
 		userConfig.configPath = resolveHomeDir(configFile)
+	}
+	if exConfigFile != "" {
+		userConfig.exConfigPath = resolveHomeDir(exConfigFile)
 	}
 
 	parseTsshConfig()
@@ -684,7 +687,7 @@ func getAllHosts(args *sshArgs) []*sshHost {
 	userConfig.doLoadConfig()
 	userConfig.doLoadExConfig()
 
-	if enableDebugLogging && tmuxDebugPaneWriter == nil {
+	if enableDebugLogging && tmuxDebugPaneWriter.Load() == nil {
 		enableDebugLogging = false
 		defer func() { enableDebugLogging = true }()
 	}

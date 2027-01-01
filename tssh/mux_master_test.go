@@ -53,7 +53,7 @@ func suppressStderr(t *testing.T) func() {
 	}
 }
 
-// newTestMuxMaster starts a master on a temporary control socket; terminate replaces the
+// newTestMuxMaster starts a control master on a temporary control socket; terminate replaces the
 // process exit of a MUX_C_TERMINATE request (nil for tests that never send one).
 func newTestMuxMaster(t *testing.T, backend SshClient, terminate func()) (*muxMaster, string) {
 	t.Helper()
@@ -61,21 +61,19 @@ func newTestMuxMaster(t *testing.T, backend SshClient, terminate func()) (*muxMa
 	dir, err := os.MkdirTemp("", "tsshmux")
 	require.NoError(t, err)
 	socket := filepath.Join(dir, "ctl")
-	param := &sshParam{args: &sshArgs{}}
+	param := &sshParam{args: &sshArgs{}, ctrlSocket: socket}
 	param.args.Destination = "test-host"
-	oriUserConfig := userConfig
 	if userConfig == nil {
-		userConfig = &tsshConfig{}
+		t.Cleanup(setUserConfigForTest(&tsshConfig{}))
 	}
-	m, err := startMuxMasterWithTerminate(param, backend, socket, terminate)
+	m, err := startMuxMasterWithTerminate(param, backend, newForwardManager(param, backend), terminate)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		m.close()
+		m.Close()
 		_ = os.RemoveAll(dir)
 		muxMastersMu.Lock()
 		muxMasters = nil
 		muxMastersMu.Unlock()
-		userConfig = oriUserConfig
 	})
 	return m, socket
 }
@@ -99,7 +97,6 @@ func TestMuxMasterProxyClientSession(t *testing.T) {
 	client := sshNewClient(ncc, chans, reqs)
 	defer func() { _ = client.Close() }()
 
-	assert.True(t, isUdpMuxMaster(client))
 	waitFor(t, "one proxy client", func() bool { return m.clientCount() == 1 })
 
 	sess, err := client.NewSession()
@@ -149,11 +146,8 @@ func TestMuxMasterControlCommands(t *testing.T) {
 	assert.Equal(t, 0, muxControlCommand(socket, "stop"))
 	waitFor(t, "socket removed", func() bool { return !isFileExist(socket) })
 	assert.Equal(t, kExitCodeToolsError, muxControlCommand(socket, "check"))
-	ok, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
-	require.NoError(t, err)
-	assert.True(t, ok)
 
-	// exit goes through a fresh master
+	// exit goes through a fresh control master
 	_, socket2 := newTestMuxMaster(t, backend, terminate)
 	assert.Equal(t, 0, muxControlCommand(socket2, "exit"))
 	select {
@@ -169,7 +163,7 @@ func TestMuxMasterRejectsBadRequests(t *testing.T) {
 	// a malformed session request is refused with a reason
 	client, err := dialMuxMaster(socket, time.Second)
 	require.NoError(t, err)
-	defer client.close()
+	defer client.Close()
 	conn := client.conn
 	require.NoError(t, muxWriteMessage(conn, kMuxCNewSession, uint32(7), "", uint32(0)))
 	msgType, body, err := muxReadMessage(conn)

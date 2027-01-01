@@ -169,13 +169,13 @@ func (c *sshUdpClient) notifyConnectionLost() {
 
 // writeConnLostStatus writes the connection lost status of c to w once a second until the
 // connection is back or alive returns false, then the reconnected message.
-func writeConnLostStatus(w io.Writer, c *sshUdpClient, alive func() bool) {
+func writeConnLostStatus(w io.Writer, client *sshUdpClient, alive func() bool) {
 	_, _ = io.WriteString(w, ansi.HideCursor)
-	for c.isReconnectTimeout() && alive() {
-		_, _ = fmt.Fprintf(w, "\r\033[0;33m%s\033[0m\x1b[K", c.getConnLostStatus())
+	for client.isReconnectTimeout() && alive() {
+		_, _ = fmt.Fprintf(w, "\r\033[0;33m%s\033[0m\x1b[K", client.getConnLostStatus())
 		time.Sleep(time.Second)
 	}
-	if !c.isReconnectTimeout() && alive() {
+	if !client.isReconnectTimeout() && alive() {
 		_, _ = fmt.Fprintf(w, "\r\033[0;32m%s\033[0m\x1b[K\r\n", "Congratulations, you have successfully reconnected to the server.")
 	}
 	_, _ = io.WriteString(w, ansi.ShowCursor)
@@ -216,11 +216,7 @@ func udpLogin(param *sshParam, tcpClient SshClient) (SshClient, error) {
 
 	args := param.args
 	debug("udp login to [%s] using UDP mode: %s", args.Destination, param.udpMode)
-
 	if enableDebugLogging {
-		if initDebugLogFile() && maxHostNameLength == 0 {
-			debug("udp debug logs are written to \x1b[0;35m%s\x1b[0m", debugLogFileName)
-		}
 		maxHostNameLength = max(maxHostNameLength, len(args.Destination))
 	}
 
@@ -239,32 +235,32 @@ func udpLogin(param *sshParam, tcpClient SshClient) (SshClient, error) {
 	}
 
 	var proxyClient *sshUdpClient
-	if param.proxy != nil {
+	if param.proxyClient != nil {
 		var ok bool
-		proxyClient, ok = param.proxy.client.(*sshUdpClient)
+		proxyClient, ok = param.proxyClient.client.(*sshUdpClient)
 		if !ok {
-			return nil, fmt.Errorf("proxy client [%T] for [%s] is not a udp client", param.proxy.client, args.Destination)
+			return nil, fmt.Errorf("proxy client [%T] for [%s] is not a udp client", param.proxyClient.client, args.Destination)
 		}
 		if mtu == 0 {
 			mtu = proxyClient.GetMaxDatagramSize()
 		}
-	} else if param.command != "" {
+	} else if param.proxyCommand != "" {
 		tcpMode = true // proxy command implies tcp
 	}
 
 	// start tsshd
-	attachMode := false
 	tsshdPath := getTsshdPath(args)
 	connectTimeout := getConnectTimeout(args)
 	sessionName := getExOptionConfig(args, "UdpSessionName")
 	var tsshdCmdBuf *strings.Builder
-	if args.Attach || strings.EqualFold(getExOptionConfig(args, "UdpSessionAttach"), "yes") {
-		attachMode = true
+	if param.attachMode {
 		var err error
 		tsshdCmdBuf, err = attachToSession(tcpClient, tsshdPath, sessionName)
 		if err != nil {
 			if errors.Is(err, errAttachTsshdTooOld) {
-				attachMode = false
+				// The remote tsshd version does not support session attachment;
+				// fall back to starting a new session without attachment.
+				param.attachMode = false
 			} else if errors.Is(err, errAttachSessionSelection) {
 				return nil, fmt.Errorf("failed to select tsshd session to attach: %v", err)
 			}
@@ -272,7 +268,7 @@ func udpLogin(param *sshParam, tcpClient SshClient) (SshClient, error) {
 		}
 		if tsshdCmdBuf == nil {
 			tsshdCmdBuf = getTsshdCommand(param, tsshdPath, mtu, tcpMode, connectTimeout)
-			if attachMode {
+			if param.attachMode {
 				tsshdCmdBuf.WriteString(" --attachable --socket")
 			}
 		}
@@ -289,15 +285,15 @@ func udpLogin(param *sshParam, tcpClient SshClient) (SshClient, error) {
 
 	// proxy command
 	var proxyCmd string
-	if proxyClient == nil && param.command != "" {
-		if !containsToken(param.command, 'p') {
-			return nil, fmt.Errorf("proxy command [%s] must use %%p to connect to the dynamically allocated tsshd port", param.command)
+	if proxyClient == nil && param.proxyCommand != "" {
+		if !containsToken(param.proxyCommand, 'p') {
+			return nil, fmt.Errorf("proxy command [%s] must use %%p to connect to the dynamically allocated tsshd port", param.proxyCommand)
 		}
 		udpParam := *param
-		udpParam.port = strconv.Itoa(serverInfo.Port)
-		expandedCommand, err := expandTokens(param.command, &udpParam, "%hnpr")
+		udpParam.serverPort = serverInfo.Port
+		expandedCommand, err := expandTokens(param.proxyCommand, &udpParam, "%hnpr")
 		if err != nil {
-			return nil, fmt.Errorf("expand proxy command [%s] failed: %v", param.command, err)
+			return nil, fmt.Errorf("expand proxy command [%s] failed: %v", param.proxyCommand, err)
 		}
 		proxyCmd = resolveHomeDir(expandedCommand)
 		debug("udp proxy command: %s", proxyCmd)
@@ -326,9 +322,9 @@ func udpLogin(param *sshParam, tcpClient SshClient) (SshClient, error) {
 		connectTimeout:   connectTimeout,
 		reconnectTimeout: reconnectTimeout,
 		sshDestName:      args.Destination,
-		attachMode:       attachMode,
+		attachMode:       param.attachMode,
 	}
-	tsshdAddr := joinHostPort(param.host, strconv.Itoa(serverInfo.Port))
+	tsshdAddr := joinHostPort(param.serverHost, serverInfo.Port)
 	clientOpts := &tsshd.UdpClientOptions{
 		EnableDebugging:      enableDebugLogging,
 		EnableWarning:        enableWarningLogging,
@@ -350,9 +346,9 @@ func udpLogin(param *sshParam, tcpClient SshClient) (SshClient, error) {
 		Compression:          getExOptionConfig(args, "UdpCompression"),
 	}
 
-	if param.proxy != nil {
+	if param.proxyClient != nil {
 		clientOpts.ProxyClient = proxyClient.SshUdpClient
-		debug("udp login to [%s] via proxy jump [%s] addr: %s", args.Destination, param.proxy.name, tsshdAddr)
+		debug("udp login to [%s] via proxy jump [%s] addr: %s", args.Destination, param.proxyClient.name, tsshdAddr)
 	} else {
 		debug("udp login to [%s] tsshd server addr: %s", param.args.Destination, tsshdAddr)
 	}
@@ -376,8 +372,8 @@ func udpLogin(param *sshParam, tcpClient SshClient) (SshClient, error) {
 
 	lastJumpUdpClient = udpClient
 
-	// preventing exit for just forwarding ports
-	if args.NoCommand || args.Background {
+	// Keep the UDP client alive until Close for forwarding-only, background, and persistent control master.
+	if args.NoCommand || args.Background || muxPersistNotify != nil {
 		udpClient.waitCloseChan = make(chan struct{}, 1)
 	}
 

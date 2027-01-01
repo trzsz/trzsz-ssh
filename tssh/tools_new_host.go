@@ -119,14 +119,15 @@ func (n *newHostTool) promptHostName() {
 
 func (n *newHostTool) promptHostPort() {
 	port, _ := strconv.ParseUint(promptTextInput("HostPort", "22", getText("newhost/port"),
-		&inputValidator{func(port string) error {
-			if port == "" {
+		&inputValidator{func(portStr string) error {
+			if portStr == "" {
 				return errors.New("empty host port")
 			}
-			if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			port, err := strconv.ParseUint(portStr, 10, 16)
+			if err != nil {
 				return fmt.Errorf("invalid host port: %v", err)
 			}
-			conn, err := net.DialTimeout("tcp", joinHostPort(n.hostName, port), 3*time.Second)
+			conn, err := net.DialTimeout("tcp", joinHostPort(n.hostName, int(port)), 3*time.Second)
 			if err != nil {
 				return fmt.Errorf("connect to server failed: %v", err)
 			}
@@ -216,7 +217,7 @@ func execNewHost(args *sshArgs) (int, bool) {
 	if !isRunningOnOldWindows.Load() && n.loginImmediately() {
 		if n.configPath != userConfig.configPath {
 			args.ConfigFile = n.configPath
-			if err := initUserConfig(args.ConfigFile); err != nil {
+			if err := initUserConfig(args.ConfigFile, args.ExConfigFile); err != nil {
 				warning("init user config [%s] failed: %v", args.ConfigFile, err)
 				return kExitCodeUserConfig, true
 			}

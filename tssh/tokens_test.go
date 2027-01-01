@@ -52,10 +52,10 @@ func TestExpandTokens(t *testing.T) {
 		args: &sshArgs{
 			Destination: "dest",
 		},
-		host:    "127.0.0.1",
-		port:    "1337",
-		user:    "penny",
-		proxies: []string{"jump"},
+		serverHost: "127.0.0.1",
+		serverPort: 1337,
+		loginUser:  "penny",
+		proxyHosts: []string{"jump"},
 	}
 	assertProxyCommand := func(original, expanded, errMsg string) {
 		t.Helper()
@@ -123,10 +123,10 @@ func TestLocalUserTokens(t *testing.T) {
 	}
 
 	param := &sshParam{
-		args: &sshArgs{Destination: "dest"},
-		host: "127.0.0.1",
-		port: "1337",
-		user: "remote",
+		args:       &sshArgs{Destination: "dest"},
+		serverHost: "127.0.0.1",
+		serverPort: 1337,
+		loginUser:  "remote",
 	}
 	assertExpanded := func(original, expanded string) {
 		t.Helper()
@@ -150,10 +150,10 @@ func TestEnvironmentVariables(t *testing.T) {
 	t.Setenv("TSSH_TEST_EMPTY", "")
 
 	param := &sshParam{
-		args: &sshArgs{Destination: "dest"},
-		host: "127.0.0.1",
-		port: "1337",
-		user: "remote",
+		args:       &sshArgs{Destination: "dest"},
+		serverHost: "127.0.0.1",
+		serverPort: 1337,
+		loginUser:  "remote",
 	}
 	assertExpanded := func(original, expanded string) {
 		t.Helper()
@@ -183,13 +183,14 @@ func TestEnvironmentVariables(t *testing.T) {
 	require.Nil(err)
 	assert.Equal("nc ${TSSH_TEST_DIR} 127.0.0.1", result)
 
-	forward, err := parseForwardCfg(param, false, "${TSSH_TEST_DIR}/a.sock ${TSSH_TEST_DIR}/b.sock")
+	forward, err := parseForwardCfg(param, kForwardLocal, false, "${TSSH_TEST_DIR}/a.sock ${TSSH_TEST_DIR}/b.sock")
 	require.Nil(err)
-	require.NotNil(forward.bindAddr)
-	assert.Equal("/home/penny/a.sock", *forward.bindAddr)
-	assert.Equal("/home/penny/b.sock", forward.destHost)
+	require.NotNil(forward)
+	assert.Equal("/home/penny/a.sock", forward.bindAddr)
+	assert.Equal("/home/penny/b.sock", forward.destAddr)
 
-	socket, err := resolveControlSocket(param, "${TSSH_TEST_DIR}/%r@%h")
+	param.args.ControlPath = "${TSSH_TEST_DIR}/%r@%h"
+	socket, err := resolveControlSocket(param)
 	require.Nil(err)
 	assert.Equal("/home/penny/remote@127.0.0.1", socket)
 }
@@ -212,9 +213,9 @@ func TestProxyJumpToken(t *testing.T) {
 		args: &sshArgs{
 			Destination: "dest",
 		},
-		host: "127.0.0.1",
-		port: "1337",
-		user: "penny",
+		serverHost: "127.0.0.1",
+		serverPort: 1337,
+		loginUser:  "penny",
 	}
 
 	assertProxyJumpToken := func(original, expanded string) {
@@ -228,34 +229,34 @@ func TestProxyJumpToken(t *testing.T) {
 	assertProxyJumpToken("_%j_", "__")
 	assertProxyJumpToken("%C", "07f25c03a322b120bcaa54d2dd0a618f2673cb1c")
 
-	param.proxies = []string{"jump"}
+	param.proxyHosts = []string{"jump"}
 	assertProxyJumpToken("%j", "jump")
 	assertProxyJumpToken("_%j_", "_jump_")
 	assertProxyJumpToken("%C", "5fa1bcd29f7fd4f17b669ffb83deb4243d52b1fa")
 
-	param.proxies = []string{"jump", "server"}
+	param.proxyHosts = []string{"jump", "server"}
 	assertProxyJumpToken("%j", "server")
 	assertProxyJumpToken("_%j_", "_server_")
 	assertProxyJumpToken("/%C/", "/dc78bc912643b984e78d7d80f9912dbc794d2455/")
 
 	// %j should return only the host, stripping the user and port if present.
-	param.proxies = []string{"user@jump"}
+	param.proxyHosts = []string{"user@jump"}
 	assertProxyJumpToken("%j", "jump")
 
-	param.proxies = []string{"jump:2222"}
+	param.proxyHosts = []string{"jump:2222"}
 	assertProxyJumpToken("%j", "jump")
 
-	param.proxies = []string{"user@jump:2222"}
+	param.proxyHosts = []string{"user@jump:2222"}
 	assertProxyJumpToken("%j", "jump")
 
-	param.proxies = []string{"[::1]"}
+	param.proxyHosts = []string{"[::1]"}
 	assertProxyJumpToken("%j", "::1")
 
-	param.proxies = []string{"user@[::1]:2222"}
+	param.proxyHosts = []string{"user@[::1]:2222"}
 	assertProxyJumpToken("%j", "::1")
 
 	// For multiple hops, %j should return the host of the last hop.
-	param.proxies = []string{"jump1", "user@jump2:2222"}
+	param.proxyHosts = []string{"jump1", "user@jump2:2222"}
 	assertProxyJumpToken("%j", "jump2")
 }
 
@@ -265,7 +266,7 @@ func TestInvalidHost(t *testing.T) {
 
 	assertInvalidHost := func(host string) {
 		t.Helper()
-		_, err := expandTokens("%h", &sshParam{args: &sshArgs{}, host: host}, "%hnpr")
+		_, err := expandTokens("%h", &sshParam{args: &sshArgs{}, serverHost: host}, "%hnpr")
 		require.NotNil(err)
 		assert.Contains(err.Error(), "contains invalid characters")
 	}
@@ -333,11 +334,11 @@ func TestControlPathHash(t *testing.T) {
 
 	newParam := func(proxies ...string) *sshParam {
 		return &sshParam{
-			args:    &sshArgs{Destination: "dest"},
-			host:    "myhost",
-			port:    "22",
-			user:    "myuser",
-			proxies: proxies,
+			args:       &sshArgs{Destination: "dest"},
+			serverHost: "myhost",
+			serverPort: 22,
+			loginUser:  "myuser",
+			proxyHosts: proxies,
 		}
 	}
 
@@ -381,7 +382,7 @@ func TestInvalidUser(t *testing.T) {
 
 	assertInvalidUser := func(user string) {
 		t.Helper()
-		_, err := expandTokens("%r", &sshParam{args: &sshArgs{}, user: user}, "%hnpr")
+		_, err := expandTokens("%r", &sshParam{args: &sshArgs{}, loginUser: user}, "%hnpr")
 		require.NotNil(err)
 		assert.Contains(err.Error(), "contains invalid characters")
 	}

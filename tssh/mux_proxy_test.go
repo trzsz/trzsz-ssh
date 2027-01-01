@@ -1,3 +1,5 @@
+//go:build !windows
+
 /*
 MIT License
 
@@ -31,6 +33,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -147,14 +150,14 @@ func (c *fakeSshClient) Listen(network, addr string) (net.Listener, error) {
 	}
 	actualAddr := net.JoinHostPort(host, portStr)
 	port, _ := strconv.Atoi(portStr)
-	ip := net.ParseIP(host)
-	if ip == nil {
-		ip = net.IPv4zero
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		ip = netip.IPv4Unspecified()
 	}
 	l := &fakeListener{
 		conns: make(chan net.Conn, 4),
 		done:  make(chan struct{}),
-		addr:  &net.TCPAddr{IP: ip, Port: port},
+		addr:  net.TCPAddrFromAddrPort(netip.AddrPortFrom(ip, uint16(port))),
 	}
 	c.listeners[network+"|"+actualAddr] = l
 	return l, nil
@@ -213,6 +216,7 @@ type fakeSshSession struct {
 	winChanges [][2]int
 	startedCh  chan struct{}
 	exitCh     chan struct{}
+	exitOnce   sync.Once
 	closedCh   chan struct{}
 	stdinR     *io.PipeReader
 	stdinW     *io.PipeWriter
@@ -262,7 +266,7 @@ func (s *fakeSshSession) finish(code int) {
 	s.mu.Unlock()
 	_ = s.stdoutW.Close()
 	_ = s.stderrW.Close()
-	close(s.exitCh)
+	s.signalExit()
 }
 
 func (s *fakeSshSession) Wait() error {
@@ -281,7 +285,15 @@ func (s *fakeSshSession) Close() error {
 	_ = s.stdinR.Close()
 	_ = s.stdoutW.Close()
 	_ = s.stderrW.Close()
+	// Unblock Wait, matching real SSH sessions where Close ends the session.
+	s.signalExit()
 	return nil
+}
+
+func (s *fakeSshSession) signalExit() {
+	s.exitOnce.Do(func() {
+		close(s.exitCh)
+	})
 }
 
 func (s *fakeSshSession) Shell() error { return s.start(func() { s.shell = true }) }
@@ -374,6 +386,29 @@ func (s *fakeSshSession) GetExitCode() int {
 	return s.exitCode
 }
 
+// muxAcceptProxyHandshake performs the mux hello exchange and expects a MUX_C_PROXY
+// request. It replies with MUX_S_PROXY, after which the connection carries SSH packets.
+func muxAcceptProxyHandshake(conn net.Conn, serverInfo *muxTsshInfo) error {
+	if _, err := muxServerHello(conn, serverInfo); err != nil {
+		return err
+	}
+	msgType, body, err := muxReadMessage(conn)
+	if err != nil {
+		return fmt.Errorf("read mux request failed: %w", err)
+	}
+	if msgType != kMuxCProxy {
+		return fmt.Errorf("expected mux proxy request, got 0x%08x", msgType)
+	}
+	rid, ok := muxReadUint32(&body)
+	if !ok {
+		return errors.New("mux proxy request missing request id")
+	}
+	if err := muxWriteMessage(conn, kMuxSProxy, rid); err != nil {
+		return fmt.Errorf("write mux proxy response failed: %w", err)
+	}
+	return nil
+}
+
 // newMuxTestClient connects an x/crypto mux proxy client to a muxProxyConn over loopback tcp.
 func newMuxTestClient(t *testing.T, backend SshClient) (*ssh.Client, *muxProxyConn) {
 	t.Helper()
@@ -388,17 +423,17 @@ func newMuxTestClient(t *testing.T, backend SshClient) (*ssh.Client, *muxProxyCo
 			pcCh <- nil
 			return
 		}
-		if err := muxAcceptProxyHandshake(serverSide); err != nil {
+		if err := muxAcceptProxyHandshake(serverSide, &muxTsshInfo{}); err != nil {
 			_ = serverSide.Close()
 			pcCh <- nil
 			return
 		}
-		pc := newMuxProxyConn(serverSide, backend, nil)
+		pc := newMuxProxyConn(serverSide, backend, &muxMaster{param: &sshParam{args: &sshArgs{}}}, nil)
 		pcCh <- pc
 		pc.serve()
 	}()
 
-	clientSide, err := net.Dial("tcp", listener.Addr().String())
+	clientSide, err := net.DialTimeout("tcp", listener.Addr().String(), 3*time.Second)
 	require.NoError(t, err)
 	conn, chans, reqs, err := ssh.NewControlClientConn(clientSide)
 	require.NoError(t, err)
@@ -407,7 +442,7 @@ func newMuxTestClient(t *testing.T, backend SshClient) (*ssh.Client, *muxProxyCo
 	require.NotNil(t, pc)
 	t.Cleanup(func() {
 		_ = client.Close()
-		pc.close()
+		pc.Close()
 	})
 	return client, pc
 }
@@ -462,6 +497,8 @@ func TestMuxProxyExecExitStatus(t *testing.T) {
 }
 
 func TestMuxProxyShellPtyEnvStdin(t *testing.T) {
+	defer disableWarningForTest()()
+	defer setUserConfigForTest(&tsshConfig{})()
 	backend := newFakeSshClient()
 	client, _ := newMuxTestClient(t, backend)
 
@@ -503,7 +540,7 @@ func TestMuxProxyShellPtyEnvStdin(t *testing.T) {
 		return len(fs.winChanges) == 1 && fs.winChanges[0] == [2]int{30, 100}
 	})
 
-	// x11 and agent requests are refused by the master
+	// X11 forwarding requests are refused by the control master.
 	ok, err := sess.SendRequest("x11-req", true, nil)
 	require.NoError(t, err)
 	assert.False(t, ok)
@@ -640,15 +677,9 @@ func TestMuxProxyGlobalRequests(t *testing.T) {
 	backend := newFakeSshClient()
 	client, _ := newMuxTestClient(t, backend)
 
-	ok, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
-	require.NoError(t, err)
-	assert.True(t, ok)
-
-	ok, _, err = client.SendRequest("no-such-request@example.com", true, nil)
+	ok, _, err := client.SendRequest("no-such-request@example.com", true, nil)
 	require.NoError(t, err)
 	assert.False(t, ok)
-
-	assert.True(t, isUdpMuxMaster(&sshClientWrapper{client: client}))
 }
 
 func TestMuxProxyClientDisconnectCleansUp(t *testing.T) {

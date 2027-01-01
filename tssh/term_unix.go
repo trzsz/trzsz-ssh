@@ -40,13 +40,14 @@ import (
 	"time"
 
 	"github.com/google/shlex"
+	"golang.org/x/crypto/ssh"
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
 
 var isRunningOnOldWindows atomic.Bool
 
-const kMaxTerminalFailures = 100
+const kMaxFgRawFailures = 100
 
 type stdinState struct {
 	fd    int
@@ -61,7 +62,7 @@ func makeStdinRaw() (*stdinState, error) {
 	fd := int(os.Stdin.Fd())
 	state, err := term.MakeRaw(fd)
 	if err != nil {
-		return nil, fmt.Errorf("terminal make raw failed: %v", err)
+		return nil, fmt.Errorf("make stdin raw mode failed: %v", err)
 	}
 	return &stdinState{fd, state}, nil
 }
@@ -73,20 +74,12 @@ func resetStdin(s *stdinState) {
 	}
 }
 
-func getTerminalSize() (int, int, error) {
-	width, height, err := term.GetSize(int(os.Stdin.Fd()))
-	if err != nil {
-		return 0, 0, err
-	}
-	return width, height, nil
-}
-
-func onTerminalResize(setTerminalSize func(int, int)) {
+var onTerminalResize = func(setTerminalSize func(int, int)) {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGWINCH)
 	go func() {
 		for range ch {
-			if width, height, err := term.GetSize(int(os.Stdin.Fd())); err == nil {
+			if width, height, err := getTerminalSize(); err == nil {
 				setTerminalSize(width, height)
 			}
 		}
@@ -144,37 +137,43 @@ func splitCommandLine(command string) ([]string, error) {
 	return shlex.Split(command)
 }
 
-func suspendProcess() {
-	if err := syscall.Kill(syscall.Getpid(), syscall.SIGSTOP); err != nil {
-		warning("suspend current process failed: %v", err)
+func suspendProcess(pid int) {
+	if pid <= 0 {
+		warning("suspend process failed: invalid PID %d", pid)
+		return
+	}
+	if err := syscall.Kill(pid, syscall.SIGTSTP); err != nil {
+		warning("suspend process [%d] failed: %v", pid, err)
 		return
 	}
 
-	debug("current process is suspended")
+	debug("sent SIGTSTP to process [%d]", pid)
 }
 
-type terminalController struct {
+type foregroundRawController struct {
 	fd  int
 	raw bool
 
 	mu sync.Mutex
 
 	// state is the original terminal state to restore on exit.
-	// It is kept across SIGCONT and foreground/background transitions.
+	// It is preserved across SIGCONT and foreground transitions.
 	state *stdinState
 
 	// rawActive indicates whether raw mode has been applied since the
-	// last SIGCONT or confirmed transition to the background.
-	rawActive    bool
-	foreground   bool
-	foregroundCh chan struct{}
-	closed       bool
+	// last SIGCONT or since foreground readiness was lost.
+	rawActive bool
+	// fgReady indicates that the process is confirmed in the foreground and
+	// raw mode is active when requested.
+	fgReady   bool
+	fgReadyCh chan struct{}
+	closed    bool
 
-	// foregroundErr records the error that caused foreground recovery to stop.
-	foregroundErr error
-	// fgCheckFails counts consecutive failed foreground monitor checks.
+	// fgReadyErr records the error that stopped foreground recovery.
+	fgReadyErr error
+	// fgCheckFails counts consecutive failures to check the foreground process group.
 	fgCheckFails int
-	// rawModeFails counts consecutive failed monitor attempts to reapply raw mode.
+	// rawModeFails counts consecutive failures to reapply raw mode during monitoring.
 	rawModeFails int
 
 	contCh    chan os.Signal
@@ -183,6 +182,7 @@ type terminalController struct {
 	loopDone  chan struct{}
 	closeOnce sync.Once
 
+	// onForeground runs when foreground input becomes ready.
 	onForeground    func()
 	callbackPending bool
 
@@ -195,27 +195,29 @@ type terminalController struct {
 	resetSig bool
 }
 
-func newTerminalController(raw bool) (*terminalController, error) {
+func newForegroundRawController(raw bool) (*foregroundRawController, error) {
 	if !isTerminal {
 		return nil, nil
 	}
 
-	// Ignore SIGTTIN so background terminal reads can return EIO.
+	// Ignore SIGTTIN so reads from the controlling terminal return EIO instead of
+	// stopping this process when its process group is in the background. The
+	// foreground monitor waits until reads can resume.
 	signal.Ignore(syscall.SIGTTIN)
 
-	t := &terminalController{
-		fd:           int(os.Stdin.Fd()),
-		raw:          raw,
-		foregroundCh: make(chan struct{}),
-		contCh:       make(chan os.Signal, 1),
-		wakeCh:       make(chan struct{}, 1),
-		doneCh:       make(chan struct{}),
-		loopDone:     make(chan struct{}),
-		interval:     100 * time.Millisecond,
-		resetSig:     true,
+	t := &foregroundRawController{
+		fd:        int(os.Stdin.Fd()),
+		raw:       raw,
+		fgReadyCh: make(chan struct{}),
+		contCh:    make(chan os.Signal, 1),
+		wakeCh:    make(chan struct{}, 1),
+		doneCh:    make(chan struct{}),
+		loopDone:  make(chan struct{}),
+		interval:  100 * time.Millisecond,
+		resetSig:  true,
 	}
 
-	// Register before checking the initial foreground state.
+	// Register for SIGCONT before checking the initial foreground status.
 	signal.Notify(t.contCh, syscall.SIGCONT)
 
 	if err := t.start(); err != nil {
@@ -227,19 +229,19 @@ func newTerminalController(raw bool) (*terminalController, error) {
 	return t, nil
 }
 
-func (t *terminalController) setOnForeground(fn func()) {
+func (t *foregroundRawController) setOnForeground(fn func()) {
 	t.mu.Lock()
 	t.onForeground = fn
 	t.mu.Unlock()
 }
 
-func (t *terminalController) start() error {
+func (t *foregroundRawController) start() error {
 	t.mu.Lock()
 
 	fg, err := t.isForegroundLocked()
 	if err != nil {
 		t.mu.Unlock()
-		return fmt.Errorf("get foreground process group failed: %v", err)
+		return fmt.Errorf("terminal foreground process group query failed: %v", err)
 	}
 
 	if fg {
@@ -249,14 +251,15 @@ func (t *terminalController) start() error {
 		}
 	}
 
-	t.setForegroundLocked(fg)
+	t.setFgReadyLocked(fg)
 	t.mu.Unlock()
 
 	go t.run()
 	return nil
 }
 
-func (t *terminalController) isForegroundLocked() (bool, error) {
+// isForegroundLocked reports whether this process group is the terminal's foreground group.
+func (t *foregroundRawController) isForegroundLocked() (bool, error) {
 	if t.checkForeground != nil {
 		fg, err := t.checkForeground()
 		if err == nil {
@@ -280,18 +283,18 @@ func (t *terminalController) isForegroundLocked() (bool, error) {
 	}
 }
 
-func (t *terminalController) setForegroundErrorLocked(err error) {
-	if !t.closed && t.foregroundErr == nil {
-		t.foregroundErr = err
+func (t *foregroundRawController) setFgReadyErrorLocked(err error) {
+	if !t.closed && t.fgReadyErr == nil {
+		t.fgReadyErr = err
 		t.notifyWaitersLocked()
 	}
 }
 
-// enterRawLocked applies raw mode if it is not currently active.
+// enterRawLocked applies raw mode when it is not already active.
 //
-// The original state is saved only once. Subsequent calls to MakeRaw may
-// return a snapshot of an already-raw terminal, which must not replace it.
-func (t *terminalController) enterRawLocked() error {
+// The original terminal state is saved only once. A later MakeRaw call may
+// capture the already-raw state, which must not replace the original.
+func (t *foregroundRawController) enterRawLocked() error {
 	if !t.raw || t.rawActive {
 		return nil
 	}
@@ -312,7 +315,7 @@ func (t *terminalController) enterRawLocked() error {
 	}
 
 	if state == nil {
-		return errors.New("make stdin raw returned nil state")
+		return errors.New("stdin raw mode setup returned a nil state")
 	}
 
 	if t.state == nil {
@@ -324,37 +327,36 @@ func (t *terminalController) enterRawLocked() error {
 	return nil
 }
 
-func (t *terminalController) setForegroundLocked(fg bool) {
-	if !fg {
-		// The shell may have restored the terminal while we were in the
-		// background. Raw mode must be applied again when we return.
-		//
-		// Do not clear t.state: it remains the original state to restore.
+// setFgReadyLocked updates whether foreground input can safely resume.
+func (t *foregroundRawController) setFgReadyLocked(ready bool) {
+	if !ready {
+		// If raw mode is enabled, it must be reapplied before foreground input can resume.
+		// Do not clear t.state: it remains the original terminal state.
 		t.rawActive = false
 	}
 
-	if t.foreground == fg {
+	if t.fgReady == ready {
 		return
 	}
 
-	t.foreground = fg
+	t.fgReady = ready
 	t.notifyWaitersLocked()
 
-	if fg {
+	if ready {
 		t.requestForegroundCallbackLocked()
 	}
 }
 
-func (t *terminalController) notifyWaitersLocked() {
-	close(t.foregroundCh)
-	t.foregroundCh = make(chan struct{})
+func (t *foregroundRawController) notifyWaitersLocked() {
+	close(t.fgReadyCh)
+	t.fgReadyCh = make(chan struct{})
 }
 
 // requestForegroundCallbackLocked schedules at most one callback at a time.
 //
-// The callback is asynchronous because RedrawScreen may take some time.
+// The callback runs asynchronously because redrawing the screen may take time.
 // Further requests while it is running are coalesced.
-func (t *terminalController) requestForegroundCallbackLocked() {
+func (t *foregroundRawController) requestForegroundCallbackLocked() {
 	if t.closed || t.onForeground == nil || t.callbackPending {
 		return
 	}
@@ -379,7 +381,7 @@ func (t *terminalController) requestForegroundCallbackLocked() {
 	}()
 }
 
-func (t *terminalController) wake() {
+func (t *foregroundRawController) wake() {
 	select {
 	case <-t.doneCh:
 		return
@@ -392,11 +394,12 @@ func (t *terminalController) wake() {
 	}
 }
 
-// handleSIGCONT rechecks the actual foreground process group after SIGCONT.
+// handleSIGCONT rechecks the terminal foreground process group and reapplies
+// raw mode after SIGCONT.
 //
 // SIGCONT does not necessarily mean that the process has returned to the
 // foreground. It may also be delivered to a process that was already running.
-func (t *terminalController) handleSIGCONT() (bool, error) {
+func (t *foregroundRawController) handleSIGCONT() (bool, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -404,45 +407,44 @@ func (t *terminalController) handleSIGCONT() (bool, error) {
 		return false, nil
 	}
 
-	wasForeground := t.foreground
+	wasReady := t.fgReady
 
-	// The shell may have restored the terminal while we were stopped.
-	// Keep t.state because it contains the original state to restore.
-	// Only mark raw mode inactive so it can be applied again.
+	// The shell may have restored the terminal attributes while this process
+	// was stopped. Keep t.state as the original state to restore on exit.
+	// Mark raw mode inactive so it can be applied again.
 	t.rawActive = false
 
 	fg, err := t.isForegroundLocked()
 	if err != nil {
-		t.setForegroundLocked(false)
+		t.setFgReadyLocked(false)
 		return false, err
 	}
 
 	if !fg {
-		t.setForegroundLocked(false)
+		t.setFgReadyLocked(false)
 		return false, nil
 	}
 
 	if err := t.enterRawLocked(); err != nil {
-		t.setForegroundLocked(false)
+		t.setFgReadyLocked(false)
 		return false, err
 	}
 
-	t.setForegroundLocked(true)
+	t.setFgReadyLocked(true)
 
-	// If we were already marked as foreground, setForegroundLocked does not
-	// trigger the callback. SIGCONT may nevertheless mean that the shell has
-	// resumed the process and the screen needs to be redrawn.
+	// If the process was already marked ready, setFgReadyLocked does not
+	// trigger the callback. SIGCONT may still require a screen redraw.
 	//
 	// If another goroutine has already requested a redraw, the request is
 	// coalesced by callbackPending.
-	if wasForeground {
+	if wasReady {
 		t.requestForegroundCallbackLocked()
 	}
 
 	return true, nil
 }
 
-func (t *terminalController) run() {
+func (t *foregroundRawController) run() {
 	defer close(t.loopDone)
 
 	interval := t.interval
@@ -461,9 +463,9 @@ func (t *terminalController) run() {
 	// The timer is owned exclusively by this goroutine.
 	// A nil timerC disables the corresponding select case.
 	//
-	// Only one monitor timer is allowed at a time. Monitoring is active
-	// while the controller is in the background state and stopped after
-	// the foreground transition has been successfully completed.
+	// Only one monitor timer is allowed at a time. Polling continues while
+	// foreground recovery is pending and stops once foreground status is
+	// confirmed and any requested raw mode is active.
 	startMonitor := func() {
 		if timer != nil {
 			return
@@ -491,10 +493,10 @@ func (t *terminalController) run() {
 		timerC = nil
 	}
 
-	// start() has already checked the initial foreground state.
-	// Start polling only if the process initially started in the background.
+	// start() has already checked the initial foreground status.
+	// Poll only if foreground input is not ready yet.
 	t.mu.Lock()
-	if !t.closed && !t.foreground {
+	if !t.closed && !t.fgReady {
 		startMonitor()
 	}
 	t.mu.Unlock()
@@ -512,41 +514,39 @@ func (t *terminalController) run() {
 			// SIGCONT does not necessarily mean that the process has returned
 			// to the foreground. Recheck the actual foreground process group
 			// and reapply raw mode if necessary.
-			fg, err := t.handleSIGCONT()
+			ready, err := t.handleSIGCONT()
 			if err != nil {
 				// Avoid repeatedly logging the same consecutive error.
 				if !sigcontWarned {
-					warning("handle SIGCONT failed: %v", err)
+					warning("SIGCONT handling failed: %v", err)
 					sigcontWarned = true
 				}
 			} else {
 				sigcontWarned = false
 			}
 
-			if fg {
-				// The process has returned to the foreground.
-				// No background polling is needed.
+			if ready {
+				// Foreground input is ready, so no monitoring is needed.
 				fgWarned = false
 				rawModeWarned = false
 				stopMonitor()
 			} else {
-				// The process is still in the background, or the foreground
-				// check/raw mode reapplication failed. Keep monitoring so the
-				// process can recover when it actually returns to the foreground.
+				// The process is still in the background, or foreground recovery
+				// failed. Keep monitoring until input can safely resume.
 				startMonitor()
 			}
 
 		case <-t.wakeCh:
 			// A waiter has requested that monitoring be updated, for example
-			// [118;1:3uafter a background stdin read failed or a foreground check failed.
+			// after a background stdin read failed or a foreground check failed.
 			// Read the current state under the mutex rather than relying on
 			// the state that existed when the wake-up was sent.
 			t.mu.Lock()
-			fg := t.foreground
+			ready := t.fgReady
 			closed := t.closed
 			t.mu.Unlock()
 
-			if closed || fg {
+			if closed || ready {
 				stopMonitor()
 			} else {
 				startMonitor()
@@ -560,10 +560,10 @@ func (t *terminalController) run() {
 
 			t.mu.Lock()
 
-			// The process may have returned to the foreground, or the
-			// controller may have been closed, since this timer was started.
-			// In either case, this polling event is no longer needed.
-			if t.closed || t.foreground {
+			// Foreground input may have become ready, or the controller may
+			// have been closed, since this timer was started. In either case,
+			// this polling event is no longer needed.
+			if t.closed || t.fgReady {
 				t.mu.Unlock()
 				continue
 			}
@@ -571,21 +571,20 @@ func (t *terminalController) run() {
 			fg, err := t.isForegroundLocked()
 			if err != nil {
 				// A failed check cannot confirm that the process is in the
-				// foreground. Leave the foreground state unchanged and retry
-				// after another polling interval.
+				// foreground. Keep input unready and retry after another interval.
 				t.fgCheckFails++
-				if t.fgCheckFails >= kMaxTerminalFailures {
-					checkErr := fmt.Errorf("foreground process group check failed %d consecutive times: %v", t.fgCheckFails, err)
-					t.setForegroundErrorLocked(checkErr)
+				if t.fgCheckFails >= kMaxFgRawFailures {
+					checkErr := fmt.Errorf("terminal foreground process group check failed after %d consecutive attempts: %v", t.fgCheckFails, err)
+					t.setFgReadyErrorLocked(checkErr)
 					t.mu.Unlock()
-					warning("terminal foreground monitoring stopped: %v", checkErr)
+					warning("foreground recovery after repeated attempts failed: %v", checkErr)
 					return
 				}
 
 				t.mu.Unlock()
 
 				if !fgWarned {
-					warning("check foreground failed: %v", err)
+					warning("terminal foreground process group check failed: %v", err)
 					fgWarned = true
 				}
 
@@ -600,7 +599,7 @@ func (t *terminalController) run() {
 				// The process is still in the background.
 				// Keep raw mode inactive because the shell may have restored
 				// the terminal attributes while this process was stopped.
-				t.setForegroundLocked(false)
+				t.setFgReadyLocked(false)
 				t.mu.Unlock()
 
 				// No raw mode reapplication was needed, so allow a future
@@ -613,42 +612,43 @@ func (t *terminalController) run() {
 			// The process has returned to the foreground. Reapply raw mode
 			// before notifying waiters that input forwarding can resume.
 			if err := t.enterRawLocked(); err != nil {
-				// Do not report the process as foreground until raw mode
-				// has been successfully applied.
+				// Do not mark foreground input as ready until raw mode has been
+				// successfully applied.
 				t.rawModeFails++
-				if t.rawModeFails >= kMaxTerminalFailures {
-					rawErr := fmt.Errorf("failed to reapply stdin raw mode %d consecutive times: %v", t.rawModeFails, err)
-					t.setForegroundErrorLocked(rawErr)
+				if t.rawModeFails >= kMaxFgRawFailures {
+					rawErr := fmt.Errorf("stdin raw mode reapplication failed after %d consecutive attempts: %v", t.rawModeFails, err)
+					t.setFgReadyErrorLocked(rawErr)
 					t.mu.Unlock()
-					warning("terminal foreground monitoring stopped: %v", rawErr)
+					warning("foreground recovery after repeated attempts failed: %v", rawErr)
 					return
 				}
 
-				t.setForegroundLocked(false)
+				t.setFgReadyLocked(false)
 				t.mu.Unlock()
 
 				if !rawModeWarned {
-					warning("reapply stdin raw mode after returning to foreground failed: %v", err)
+					warning("stdin raw mode reapplication after returning to foreground failed: %v", err)
 					rawModeWarned = true
 				}
 
-				// Keep polling so raw mode restoration can be retried.
+				// Keep polling so raw mode can be reapplied.
 				startMonitor()
 				continue
 			}
 			rawModeWarned = false
 
-			// This updates the foreground state, wakes waiters and requests
-			// the foreground callback. The timer remains stopped.
-			t.setForegroundLocked(true)
+			// This marks foreground input as ready, wakes waiters and requests
+			// the foreground callback. The monitor timer remains stopped.
+			t.setFgReadyLocked(true)
 			t.mu.Unlock()
 		}
 	}
 }
 
-// waitUntilForeground waits until the process is in the foreground.
-// It reports whether this call had to wait for foreground recovery.
-func (t *terminalController) waitUntilForeground() (bool, error) {
+// waitUntilFgReady waits until this process is in the terminal's foreground
+// process group and any requested raw mode is active. It reports whether the
+// caller had to wait for foreground recovery.
+func (t *foregroundRawController) waitUntilFgReady() (bool, error) {
 	waited := false
 
 	for {
@@ -656,28 +656,28 @@ func (t *terminalController) waitUntilForeground() (bool, error) {
 
 		if t.closed {
 			t.mu.Unlock()
-			return waited, errors.New("terminal controller closed")
+			return waited, errors.New("terminal controller is closed")
 		}
 
-		if t.foregroundErr != nil {
-			err := t.foregroundErr
+		if t.fgReadyErr != nil {
+			err := t.fgReadyErr
 			t.mu.Unlock()
 			return waited, err
 		}
 
 		// Always check independently instead of trusting a notification.
-		// A notification only indicates that the foreground state may have
-		// changed; the actual process group must be checked again.
+		// A notification only indicates that foreground status may have
+		// changed; check the actual process group again before resuming input.
 		fg, err := t.isForegroundLocked()
 		if err != nil {
 			// A failed check cannot confirm that we are in the foreground.
-			// Treat the state as background so the monitor can retry.
+			// Mark foreground input as not ready so the monitor can retry.
 			waited = true
-			t.setForegroundLocked(false)
+			t.setFgReadyLocked(false)
 
 			// Capture the channel after updating the state. If the state
-			// changed, setForegroundLocked may have closed the old channel.
-			ch := t.foregroundCh
+			// changed, setFgReadyLocked may have closed the old channel.
+			ch := t.fgReadyCh
 			t.mu.Unlock()
 
 			// Let the monitor retry the foreground check.
@@ -687,7 +687,7 @@ func (t *terminalController) waitUntilForeground() (bool, error) {
 
 			select {
 			case <-t.doneCh:
-				return waited, errors.New("terminal controller closed")
+				return waited, errors.New("terminal controller is closed")
 			case <-ch:
 				// The monitor may have detected a state change.
 				// Recheck the actual foreground process group.
@@ -700,10 +700,10 @@ func (t *terminalController) waitUntilForeground() (bool, error) {
 				// We cannot resume input forwarding until raw mode has been
 				// successfully applied.
 				waited = true
-				t.setForegroundLocked(false)
+				t.setFgReadyLocked(false)
 
-				// Capture the channel after updating the foreground state.
-				ch := t.foregroundCh
+				// Capture the channel after updating foreground readiness.
+				ch := t.fgReadyCh
 				t.mu.Unlock()
 
 				// Let the monitor retry entering raw mode.
@@ -711,7 +711,7 @@ func (t *terminalController) waitUntilForeground() (bool, error) {
 
 				select {
 				case <-t.doneCh:
-					return waited, errors.New("terminal controller closed")
+					return waited, errors.New("terminal controller is closed")
 				case <-ch:
 					// Wait for the monitor to successfully reapply raw mode,
 					// then recheck the actual foreground state.
@@ -719,36 +719,36 @@ func (t *terminalController) waitUntilForeground() (bool, error) {
 				}
 			}
 
-			t.setForegroundLocked(true)
+			t.setFgReadyLocked(true)
 			t.mu.Unlock()
 
 			// The monitor may still have a timer from the background state.
-			// Wake it so it can stop monitoring promptly.
+			// Wake it so it can stop polling promptly.
 			t.wake()
 			return waited, nil
 		}
 
 		// The process is confirmed to be in the background.
-		// setForegroundLocked(false) also marks raw mode inactive because
+		// setFgReadyLocked(false) also marks raw mode inactive because
 		// the shell may restore terminal attributes while we are stopped.
 		waited = true
-		t.setForegroundLocked(false)
+		t.setFgReadyLocked(false)
 
 		// Capture the notification channel while holding the mutex to avoid
-		// missing a foreground transition betwee[118;1:3un checking the state and
+		// missing a foreground transition between checking the state and
 		// starting to wait.
-		ch := t.foregroundCh
+		ch := t.fgReadyCh
 
 		t.mu.Unlock()
 
-		// Ensure background polling is active, including after a previous
+		// Ensure foreground polling is active, including after a previous
 		// monitor check failed. If monitoring is already active, this is a
 		// harmless wake-up.
 		t.wake()
 
 		select {
 		case <-t.doneCh:
-			return waited, errors.New("terminal controller closed")
+			return waited, errors.New("terminal controller is closed")
 
 		case <-ch:
 			// Recheck the actual foreground process group instead of assuming
@@ -757,7 +757,7 @@ func (t *terminalController) waitUntilForeground() (bool, error) {
 	}
 }
 
-func (t *terminalController) Close() {
+func (t *foregroundRawController) Close() {
 	if t == nil {
 		return
 	}
@@ -778,8 +778,8 @@ func (t *terminalController) Close() {
 		t.mu.Lock()
 
 		if t.state != nil {
-			// Do not restore terminal attributes while in the background.
-			// The shell owns the terminal in that case, and tcsetattr may
+			// Restore terminal attributes only when this process is confirmed
+			// to be in the foreground. Restoring them in the background may
 			// generate SIGTTOU.
 			fg, err := t.isForegroundLocked()
 			if err == nil && fg {
@@ -789,7 +789,7 @@ func (t *terminalController) Close() {
 					resetStdin(t.state)
 				}
 			} else if err != nil {
-				debug("skip terminal restore because foreground check failed: %v", err)
+				debug("terminal restore skipped because foreground process group check failed: %v", err)
 			}
 
 			t.state = nil
@@ -814,4 +814,13 @@ func injectConsoleSpace() error {
 
 func windowsDnsServers() []dnsServer {
 	return nil
+}
+
+func getTerminalSizeFallback() (int, int, error) {
+	return 0, 0, errors.New("no terminal screen buffer available")
+}
+
+var getTerminalModes = func(fd uintptr) (ssh.TerminalModes, error) {
+	// TODO Convert termios from fd (matching OpenSSH behavior) into ssh.TerminalModes.
+	return ssh.TerminalModes{}, nil
 }

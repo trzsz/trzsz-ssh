@@ -624,7 +624,14 @@ trzsz-ssh ( tssh ) with [tsshd](https://github.com/trzsz/tsshd) also supports in
       #!! encQuestionAnswer1 756b17766f45bdc44c37f811db9990b0880318d5f00f6531b15e068ef1fde2666550
   ```
 
-- With `ControlMaster` multiplexing (also with `ControlPersist`, e.g. in older versions of the `Warp` terminal) `tssh` logs in by itself, so the options above apply as they are. The `Ctrl` prefixed `Automated Interaction` options of earlier versions are no longer needed.
+- When creating a new OpenSSH master in non-UDP mode with `ControlMasterBackend openssh`, use the `Automated Interaction` described above with the `Ctrl` prefix to automatically handle password prompts during the master's login, for example:
+
+  ```
+  Host ctrl
+      #!! CtrlExpectCount 1  # Configure the number of automated interactions, typically only requires entering the password once
+      #!! CtrlExpectPattern1 *assword    # Configure the matching expression for the password prompt
+      #!! CtrlExpectSendPass1 d7983b...  # Configure the password encoded by `tssh --enc-secret`
+  ```
 
 - Support remember `Passphrase` for private keys ( It's recommended to use `ssh-agent` ). Support configuring `Passphrase` together with `IdentityFile`. Support configuring `Passphrase` using private key filename instead of host alias. For example:
 
@@ -752,7 +759,21 @@ trzsz-ssh ( tssh ) with [tsshd](https://github.com/trzsz/tsshd) also supports in
       #!! OtpCommand2 python C:\your_python_code.py %q
   ```
 
-- With `ControlMaster` multiplexing (also with `ControlPersist`, e.g. in older versions of the `Warp` terminal) `tssh` logs in by itself, so the options above apply as they are. The `Ctrl` prefixed `Automated Interaction` options of earlier versions are no longer needed.
+- When creating a new OpenSSH master in non-UDP mode with `ControlMasterBackend openssh`, use the `Automated Interaction` described above with the `Ctrl` prefix to automatically handle OTP prompts during the master's login, for example:
+
+  ```
+  Host ctrl_totp
+      #!! CtrlExpectCount 1  # Configure the number of automated interactions
+      #!! CtrlExpectPattern1 code:  # Configure the matching expression for the password prompt (totp 2FA)
+      #!! CtrlExpectSendTotp1 xxxxx  # Configure the secret (plain text) of totp, generally obtained by scanning the QR code
+      #!! CtrlExpectSendEncTotp1 622ada31cf...  # Or configure the encrypted secret of totp encoded using `tssh --enc-secret`
+
+  Host ctrl_otp
+      #!! CtrlExpectCount 1  # Configure the number of automated interactions
+      #!! CtrlExpectPattern1 token:  # Configure the matching expression for the password prompt (one-time password)
+      #!! CtrlExpectSendOtp1 oathtool --totp -b xxxxx  # Configure the command line to obtain the one-time password
+      #!! CtrlExpectSendEncOtp1 77b4ce85d0...  # Or configure the encrypted command line encoded using `tssh --enc-secret`
+  ```
 
 ### Custom Configuration
 
@@ -1085,7 +1106,7 @@ Host xxx
     #!! UdpCompression zstd
 ```
 
-- `UdpMode`: `no` (the default: tssh works in TCP mode), `yes` (default protocol: `QUIC`), `QUIC` ([QUIC](https://github.com/quic-go/quic-go) protocol: faster speed), `KCP` ([KCP](https://github.com/xtaci/kcp-go) protocol: lower latency).
+- `UdpMode`: `no` (the default: tssh works in non-UDP mode), `yes` (default protocol: `QUIC`), `QUIC` ([QUIC](https://github.com/quic-go/quic-go) protocol: faster speed), `KCP` ([KCP](https://github.com/xtaci/kcp-go) protocol: lower latency).
 
 - `TsshdPort`: Specifies the port range that tsshd listens on, default is [61001, 61999]. You can specify multiple discrete ports (e.g., `6022,7022`) or multiple discrete ranges (e.g., `8010-8020,9020-9030,10080`); tsshd will randomly choose an available port. You can also specify the port on the command line using `--tsshd-port`.
 
@@ -1112,27 +1133,6 @@ Host xxx
 - `UdpSessionName`: Customizes the session name. This only takes effect when `UdpSessionAttach` is set to `yes` or when logging in with the `--attach` argument. If a session with this name already exists on the server, it will attach directly; if not, a new session with this name will be created for automatic attachment in future logins.
 
 - `UdpCompression`: Set to `zstd` to enable Zstandard compression for UDP session output. Defaults to `zstd` when supported by the server. Set to `none` to disable compression.
-
-### Connection Multiplexing
-
-- `tssh` is its own `ControlMaster`: with `-M` (or `ControlMaster yes|auto` and a `ControlPath` in `~/.ssh/config`) the first login keeps its connection open on a control socket, and later logins reuse it without a new SSH login. This works for TCP and for UDP mode, where the multiplexed sessions share one `tsshd` connection.
-
-  ```sh
-  tssh --udp -M -S ~/.ssh/ctl-%C xxx        # the master: logs in normally and listens on the control socket
-  tssh -S ~/.ssh/ctl-%C xxx                 # further sessions, commands, -L / -R / -D forwards reuse the connection
-  ssh -S ~/.ssh/ctl-%C xxx                  # OpenSSH clients (ssh, scp, rsync, ...) can use the tssh master too
-  tssh -O check -S ~/.ssh/ctl-%C xxx        # check | exit | stop | forward | cancel
-  ```
-
-- Clients attach to a `tssh` master the way OpenSSH does: the master runs the session on the client's terminal, so trzsz ( trz / tsz ) works in every multiplexed session and, in UDP mode, every session shows the connection lost notification. The master handles the escape sequences `~.` (terminate the session), `~?` and `~~` of these sessions, and serves X11 and agent forwarding requested by OpenSSH clients with its own display and agent.
-
-- Logins that need X11 forwarding, agent forwarding, `--upload-file`, waypipe, UDP port forwarding, `--attach` or `Automated Interaction` keep a channel of their own through the master instead (proxy mode).
-
-- An OpenSSH master is used as well: in TCP mode with trzsz disabled ( `EnableTrzsz no` ) `tssh` hands its terminal to it like `ssh` does, otherwise it uses its own channel through the master so that trzsz keeps working. In UDP mode `tssh` always uses its own channel, to start `tsshd` on the server.
-
-- When the shell of the master exits while multiplexed clients are still connected, the master keeps running until they exit (press `Ctrl+C` to force exit). `tssh -M -N xxx` keeps a master running without a shell.
-
-- `ControlPersist yes|<time>` works like in OpenSSH, in TCP and in UDP mode: the first login starts the master in background ( it logs in on the terminal, so prompts work as usual ) and runs its session as a client of it. The master exits `<time>` after the last client left, or on `tssh -O exit` / `tssh -O stop`.
 
 ### UDP Port Forwarding
 
@@ -1168,7 +1168,40 @@ When running in UDP mode, UDP port forwarding is supported.
 
 - `ForwardUdpTimeout`: Sets the idle timeout for UDP forwarding sessions; the corresponding forwarding session will be cleared automatically if no data is sent or received within this period to free resources. Default is 5 minutes.
 
-### Trouble shooting
+### Connection Multiplexing
+
+Use `-M` to explicitly create a master, or configure `ControlMaster auto` and `ControlPath` in `~/.ssh/config` to let `tssh` automatically create a master on the first login and reuse it for subsequent logins. The transport mode used when creating a new master determines whether it is a UDP or non-UDP master. UDP masters are provided by `tssh`. For newly created non-UDP masters, `ControlMasterBackend` determines whether `tssh` or OpenSSH provides the master.
+
+Configure `ControlPersist` to keep the master running after the initial client exits, allowing subsequent connections to reuse it.
+
+#### UDP Multiplexing
+
+To explicitly create a UDP master:
+
+```sh
+tssh --udp -M -S ~/.ssh/ctl-%C xxx        # Create a UDP master
+tssh -S ~/.ssh/ctl-%C xxx                 # Subsequent sessions, commands, and -L / -R / -D forwarding reuse the connection
+ssh -S ~/.ssh/ctl-%C xxx                  # OpenSSH clients (ssh, scp, rsync, etc.) can also use the tssh master
+tssh -O check -S ~/.ssh/ctl-%C xxx        # Supported commands: check | exit | stop | forward | cancel
+```
+
+- **Use a UDP-mode tssh master (recommended)**: When a `tssh` client creates a master on its first login in UDP mode, either explicitly with `-M` or automatically through `ControlMaster auto` and `ControlPath`, it establishes an SSH connection and starts one `tsshd` process on the destination host. Subsequent `tssh` and OpenSSH clients using the same `ControlPath` are handled by the `tssh` master and share that `tsshd` process and UDP connection. They do not need another SSH login or another `tsshd` process. Passenger mode is used by default: clients pass the file descriptors required for each session to the master, which handles the session. Therefore, OpenSSH clients can also use the features of tssh's UDP mode.
+
+- **The ControlPath is already occupied by an OpenSSH master**: A UDP-mode `tssh` client can reuse the existing OpenSSH master's SSH connection to start a `tsshd` process on the destination host. However, the OpenSSH master does not manage or share that `tsshd` process or its UDP connection. Each UDP-mode `tssh` session starts its own `tsshd` process and uses its own UDP connection.
+
+- **The ControlPath is already occupied by a tssh master created in non-UDP mode**: A UDP-mode `tssh` client can reuse the existing non-UDP `tssh` master's SSH connection to start a `tsshd` process on the destination host. However, the existing master does not become a UDP master and does not manage or share that `tsshd` process or its UDP connection. Each UDP-mode `tssh` session starts its own `tsshd` process and uses its own UDP connection.
+
+- **Using a jump host with a non-UDP master**: When a UDP-mode `tssh` session reuses either an OpenSSH master or a `tssh` master created in non-UDP mode through a jump host, `tssh` starts an additional `tsshd` process on the jump host to forward UDP traffic to the destination host. This additional process is not needed when the session reuses a UDP-mode `tssh` master.
+
+#### TCP Multiplexing
+
+- **Use tssh as the master (recommended)**: When a new master is needed for a TCP connection and the `ControlPath` is not already in use, `tssh` provides the master by default unless `ControlMasterBackend openssh` is configured. Subsequent `tssh` and OpenSSH clients can reuse the connection through the same `ControlPath`. The `tssh` master creates sessions and handles the tssh-specific features it supports within the master process. This allows both `tssh` and OpenSSH clients to share the `tssh` master's connection and use the features provided by the master.
+
+- **Connect tssh to an existing OpenSSH master**: If the `ControlPath` is already occupied by an OpenSSH master, `tssh` reuses its existing SSH connection without performing another SSH login. For sessions where tssh-specific features are disabled, `tssh` uses Passenger mode and lets the OpenSSH master handle the session. For sessions where tssh-specific features are enabled, such as trzsz file transfer, `tssh` uses Proxy mode. The OpenSSH master only provides the SSH transport channel, while the `tssh` client establishes and handles the session itself to support these features.
+
+- **Use OpenSSH as the master**: If you want OpenSSH, rather than `tssh`, to provide a new master, set `ControlMasterBackend openssh` in non-UDP mode. When the `ControlPath` is not already in use and a new master needs to be created, `tssh` starts a separate OpenSSH process as the master. The resulting master can be used in the same way as an existing OpenSSH master. Note that `ControlMasterBackend` only affects newly created masters and does not replace an existing master.
+
+### Troubleshooting
 
 - In older versions of the Warp terminal, the features like blocks requires renaming `tssh` to `ssh`. It is recommended to create a soft link (friendly for updates):
 

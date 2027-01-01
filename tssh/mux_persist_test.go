@@ -38,9 +38,8 @@ import (
 )
 
 func TestGetControlPersist(t *testing.T) {
-	oriUserConfig := userConfig
-	userConfig = &tsshConfig{}
-	defer func() { userConfig = oriUserConfig }()
+	defer disableWarningForTest()()
+	defer setUserConfigForTest(&tsshConfig{})()
 
 	tests := []struct {
 		value   string
@@ -100,24 +99,24 @@ func TestMuxMasterPersistIdleTimeout(t *testing.T) {
 	defer close(client.done)
 	m, _ := newTestMuxMaster(t, client, nil)
 
-	// a connected client keeps the master alive beyond the timeout
+	// a connected client keeps the control master alive beyond the timeout
 	pc := &muxProxyConn{}
 	m.connMu.Lock()
-	m.conns[pc] = struct{}{}
+	m.proxyConns[pc] = struct{}{}
 	m.connMu.Unlock()
 
 	exited := runPersist(m, client, 200*time.Millisecond)
 	select {
 	case <-exited:
-		t.Fatal("master exited while a client was connected")
+		t.Fatal("control master exited while a client was connected")
 	case <-time.After(500 * time.Millisecond):
 	}
 
 	// the timeout starts when the last client leaves
-	m.removeConn(pc)
+	m.removeProxyConn(pc)
 	waitClosed(t, exited, "idle exit", 2*time.Second)
 
-	// a master nobody ever connected to exits after the timeout as well
+	// a control master nobody ever connected to exits after the timeout as well
 	m2, _ := newTestMuxMaster(t, client, nil)
 	waitClosed(t, runPersist(m2, client, 100*time.Millisecond), "idle exit without clients", 2*time.Second)
 }
@@ -131,7 +130,7 @@ func TestMuxMasterPersistStopAndLost(t *testing.T) {
 	exited := runPersist(m, client, 0)
 	select {
 	case <-exited:
-		t.Fatal("master without timeout exited")
+		t.Fatal("control master without timeout exited")
 	case <-time.After(300 * time.Millisecond):
 	}
 	m.stopListening()
@@ -145,7 +144,7 @@ func TestMuxMasterPersistStopAndLost(t *testing.T) {
 	waitClosed(t, exited, "exit on connection lost", time.Second)
 }
 
-// kPersistStubEnv makes the test binary act as a background master when spawnMuxPersistMaster
+// kPersistStubEnv makes the test binary act as a background control master when spawnMuxPersistMaster
 // runs it again, see TestMain.
 const kPersistStubEnv = "TSSH_TEST_PERSIST_STUB"
 
@@ -187,7 +186,7 @@ func spawnPersistStub(t *testing.T, mode string) <-chan [2]any {
 	t.Setenv(kPersistStubEnv, mode)
 	done := make(chan [2]any, 1)
 	go func() {
-		code, err := spawnMuxPersistMaster([]string{"-test.run=^$"})
+		code, err := spawnMuxPersistMaster(&sshParam{asProxy: true, args: &sshArgs{originalDest: "-test.run=^$"}})
 		done <- [2]any{code, err}
 	}()
 	return done
@@ -218,7 +217,7 @@ func TestSpawnMuxPersistMasterLoginFailed(t *testing.T) {
 }
 
 func TestSpawnMuxPersistMasterInterrupted(t *testing.T) {
-	// keep the test process alive: the interrupt is only for the background master
+	// keep the test process alive: the interrupt is only for the background control master
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt)
 	defer signal.Stop(sigCh)
@@ -230,12 +229,12 @@ func TestSpawnMuxPersistMasterInterrupted(t *testing.T) {
 	for {
 		select {
 		case r := <-done:
-			assert.Equal(t, 130, r[0], "Ctrl+C reaches the background master and its exit code is kept")
+			assert.Equal(t, 130, r[0], "Ctrl+C reaches the background control master and its exit code is kept")
 			return
 		case <-ticker.C:
 			_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
 		case <-deadline:
-			t.Fatal("interrupt did not end the background master")
+			t.Fatal("interrupt did not end the background control master")
 		}
 	}
 }

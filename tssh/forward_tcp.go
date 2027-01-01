@@ -91,25 +91,27 @@ func (l *cleanupListener) Close() error {
 	return err
 }
 
-func listenOnLocalTCP(gateway bool, addr *string, port, name string, unlinkUnix bool, bindMask int) (listeners []net.Listener) {
+func listenOnLocalTCP(spec *forwardSpec, gateway bool, unlinkUnix bool, bindMask int) (listeners []net.Listener) {
+	port := spec.bindPort
+
 	listen := func(network, address string) {
 		if unlinkUnix && network == "unix" {
 			if err := unlinkStaleUnixSocket(address); err != nil {
-				warning("%s unlink [%s] failed: %v", name, address, err)
+				warning("%s unlink [%s] failed: %v", spec, address, err)
 				return
 			}
 		}
 
 		listener, err := net.Listen(network, address)
 		if err != nil {
-			warning("%s listen on local [%s] [%s] failed: %v", name, network, address, err)
+			warning("%s listen on local [%s] [%s] failed: %v", spec, network, address, err)
 			return
 		}
 
 		if network == "unix" {
 			mode := os.FileMode(0666) &^ os.FileMode(bindMask)
 			if err := os.Chmod(address, mode); err != nil {
-				warning("%s chmod unix socket [%s] to %#o failed: %v", name, address, mode, err)
+				warning("%s chmod unix socket [%s] to %#o failed: %v", spec, address, mode, err)
 				_ = listener.Close()
 				_ = os.Remove(address)
 				return
@@ -117,69 +119,87 @@ func listenOnLocalTCP(gateway bool, addr *string, port, name string, unlinkUnix 
 			listener = &cleanupListener{listener, newFileUnlinker(address, listener)}
 		}
 
-		debug("%s listen on local [%s] [%s] success", name, network, address)
+		if port == 0 {
+			port = getPortFromAddr(listener)
+			if enableDebugLogging && port != 0 {
+				if prefix, found := strings.CutSuffix(address, ":0"); found {
+					address = fmt.Sprintf("%s:%d", prefix, port)
+				}
+			}
+		}
+		debug("%s listen on local [%s] [%s] success", spec, network, address)
+
 		listeners = append(listeners, listener)
-		addOnCloseFunc(func() { _ = listener.Close() })
 	}
 
-	if addr == nil && gateway || addr != nil && (*addr == "" || *addr == "*") {
+	if port == -1 {
+		listen("unix", spec.bindAddr)
+		return
+	}
+
+	if spec.bindAddr == "" && gateway || spec.bindAddr == "*" {
 		listen("tcp4", joinHostPort("0.0.0.0", port))
 		listen("tcp6", joinHostPort("::", port))
 		return
 	}
 
-	if addr == nil {
+	if spec.bindAddr == "" {
 		listen("tcp4", joinHostPort("127.0.0.1", port))
 		listen("tcp6", joinHostPort("::1", port))
 		return
 	}
 
-	if strings.HasPrefix(*addr, "/") && port == "-1" {
-		listen("unix", *addr)
-		return
-	}
-
-	listen("tcp", joinHostPort(*addr, port))
+	listen("tcp", joinHostPort(spec.bindAddr, port))
 	return
 }
 
-func listenOnRemoteTCP(gateway bool, client SshClient, f *forwardCfg) (listeners []net.Listener) {
-	addr, port := f.bindAddr, strconv.Itoa(f.bindPort)
+func listenOnRemoteTCP(gateway bool, client SshClient, spec *forwardSpec) (listeners []net.Listener) {
+	port := spec.bindPort
+
 	listen := func(network, address string) {
 		listener, err := client.Listen(network, address)
 		if err != nil {
 			if network == "tcp6" {
-				debug("remote forwarding [%v] listen on remote [%s] [%s] failed: %v", f, network, address, err)
+				debug("%s listen on remote [%s] [%s] failed: %v", spec, network, address, err)
 			} else if reason := forwardDeniedReason(err, network); reason != "" {
-				warning("The remote forwarding [%v] was denied. %s", f, reason)
+				warning("%s was denied. %s", spec, reason)
 			} else {
-				warning("remote forwarding [%v] listen on remote [%s] [%s] failed: %v", f, network, address, err)
+				warning("%s listen on remote [%s] [%s] failed: %v", spec, network, address, err)
 			}
-		} else {
-			debug("remote forwarding [%v] listen on remote [%s] [%s] success", f, network, address)
-			listeners = append(listeners, listener)
-			addOnCloseFunc(func() { _ = listener.Close() })
+			return
 		}
+
+		if port == 0 {
+			port = getPortFromAddr(listener)
+			if enableDebugLogging && port != 0 {
+				if prefix, found := strings.CutSuffix(address, ":0"); found {
+					address = fmt.Sprintf("%s:%d", prefix, port)
+				}
+			}
+		}
+		debug("%s listen on remote [%s] [%s] success", spec, network, address)
+
+		listeners = append(listeners, listener)
 	}
 
-	if addr == nil && gateway || addr != nil && (*addr == "" || *addr == "*") {
+	if port == -1 {
+		listen("unix", spec.bindAddr)
+		return
+	}
+
+	if spec.bindAddr == "" && gateway || spec.bindAddr == "*" {
 		listen("tcp4", joinHostPort("0.0.0.0", port))
 		listen("tcp6", joinHostPort("::", port))
 		return
 	}
 
-	if addr == nil {
+	if spec.bindAddr == "" {
 		listen("tcp4", joinHostPort("127.0.0.1", port))
 		listen("tcp6", joinHostPort("::1", port))
 		return
 	}
 
-	if strings.HasPrefix(*addr, "/") && port == "-1" {
-		listen("unix", *addr)
-		return
-	}
-
-	listen("tcp", joinHostPort(*addr, port))
+	listen("tcp", joinHostPort(spec.bindAddr, port))
 	return
 }
 
@@ -189,7 +209,7 @@ func (d sshResolver) Resolve(ctx context.Context, name string) (context.Context,
 	return ctx, []byte{}, nil
 }
 
-func dynamicForward(client SshClient, b *bindCfg, gateway bool, timeout time.Duration, unlinkUnix bool, bindMask int) []net.Listener {
+func dynamicForward(client SshClient, spec *forwardSpec, gateway bool, timeout time.Duration, unlinkUnix bool, bindMask int) []net.Listener {
 	var dialError = errors.New("DIAL_ERROR_" + uuid.NewString())
 	server, err := socks5.New(&socks5.Config{
 		Resolver: &sshResolver{},
@@ -197,9 +217,9 @@ func dynamicForward(client SshClient, b *bindCfg, gateway bool, timeout time.Dur
 			conn, err := client.DialTimeout(network, addr, timeout)
 			if err != nil {
 				if reason := forwardDeniedReason(err, network); reason != "" {
-					warning("The dynamic forwarding [%v] was denied. %s", b, reason)
+					warning("%s was denied. %s", spec, reason)
 				} else {
-					warning("dynamic forwarding [%v] dial [%s] [%s] failed: %v", b, network, addr, err)
+					warning("%s dial [%s] [%s] failed: %v", spec, network, addr, err)
 				}
 				err = dialError
 			}
@@ -208,12 +228,11 @@ func dynamicForward(client SshClient, b *bindCfg, gateway bool, timeout time.Dur
 		Logger: log.New(io.Discard, "", log.LstdFlags),
 	})
 	if err != nil {
-		warning("dynamic forwarding [%v] failed: %v", b, err)
+		warning("%s failed: %v", spec, err)
 		return nil
 	}
 
-	name := fmt.Sprintf("dynamic forwarding [%v]", b)
-	listeners := listenOnLocalTCP(gateway, b.addr, strconv.Itoa(b.port), name, unlinkUnix, bindMask)
+	listeners := listenOnLocalTCP(spec, gateway, unlinkUnix, bindMask)
 	for _, listener := range listeners {
 		go func(listener net.Listener) {
 			defer func() { _ = listener.Close() }()
@@ -221,10 +240,10 @@ func dynamicForward(client SshClient, b *bindCfg, gateway bool, timeout time.Dur
 				conn, err := listener.Accept()
 				if err != nil {
 					if tsshd.IsClosedError(err) {
-						debug("dynamic forwarding [%v] closed: %v", b, err)
+						debug("%s closed: %v", spec, err)
 						break
 					}
-					warning("dynamic forwarding [%v] accept failed: %v", b, err)
+					warning("%s accept failed: %v", spec, err)
 					break
 				}
 				go func() {
@@ -247,7 +266,7 @@ func dynamicForward(client SshClient, b *bindCfg, gateway bool, timeout time.Dur
 								return
 							}
 						}
-						debug("dynamic forwarding [%v] serve failed: %v", b, err)
+						debug("%s serve failed: %v", spec, err)
 					}
 				}()
 			}
@@ -256,18 +275,17 @@ func dynamicForward(client SshClient, b *bindCfg, gateway bool, timeout time.Dur
 	return listeners
 }
 
-func localForwardTCP(client SshClient, f *forwardCfg, gateway bool, timeout time.Duration, unlinkUnix bool, bindMask int) []net.Listener {
+func localForwardTCP(client SshClient, spec *forwardSpec, gateway bool, timeout time.Duration, unlinkUnix bool, bindMask int) []net.Listener {
 	var remoteNet, remoteAddr string
-	if f.destPort == -1 && strings.HasPrefix(f.destHost, "/") {
+	if spec.destPort == -1 {
 		remoteNet = "unix"
-		remoteAddr = f.destHost
+		remoteAddr = spec.destAddr
 	} else {
 		remoteNet = "tcp"
-		remoteAddr = joinHostPort(f.destHost, strconv.Itoa(f.destPort))
+		remoteAddr = joinHostPort(spec.destAddr, spec.destPort)
 	}
 
-	name := fmt.Sprintf("local forwarding [%v]", f)
-	listeners := listenOnLocalTCP(gateway, f.bindAddr, strconv.Itoa(f.bindPort), name, unlinkUnix, bindMask)
+	listeners := listenOnLocalTCP(spec, gateway, unlinkUnix, bindMask)
 	for _, listener := range listeners {
 		go func(listener net.Listener) {
 			defer func() { _ = listener.Close() }()
@@ -275,18 +293,18 @@ func localForwardTCP(client SshClient, f *forwardCfg, gateway bool, timeout time
 				local, err := listener.Accept()
 				if err != nil {
 					if tsshd.IsClosedError(err) {
-						debug("local forwarding [%v] closed: %v", f, err)
+						debug("%s closed: %v", spec, err)
 						break
 					}
-					warning("local forwarding [%v] accept failed: %v", f, err)
+					warning("%s accept failed: %v", spec, err)
 					break
 				}
 				remote, err := client.DialTimeout(remoteNet, remoteAddr, timeout)
 				if err != nil {
 					if reason := forwardDeniedReason(err, remoteNet); reason != "" {
-						warning("The local forwarding [%v] was denied. %s", f, reason)
+						warning("%s was denied. %s", spec, reason)
 					} else {
-						warning("local forwarding [%v] dial [%s] [%s] failed: %v", f, remoteNet, remoteAddr, err)
+						warning("%s dial [%s] [%s] failed: %v", spec, remoteNet, remoteAddr, err)
 					}
 					_ = local.Close()
 					continue
@@ -298,17 +316,17 @@ func localForwardTCP(client SshClient, f *forwardCfg, gateway bool, timeout time
 	return listeners
 }
 
-func remoteForwardTCP(client SshClient, f *forwardCfg, gateway bool, timeout time.Duration) []net.Listener {
+func remoteForwardTCP(client SshClient, spec *forwardSpec, gateway bool, timeout time.Duration) []net.Listener {
 	var localNet, localAddr string
-	if f.destPort == -1 && strings.HasPrefix(f.destHost, "/") {
+	if spec.destPort == -1 {
 		localNet = "unix"
-		localAddr = f.destHost
+		localAddr = spec.destAddr
 	} else {
 		localNet = "tcp"
-		localAddr = joinHostPort(f.destHost, strconv.Itoa(f.destPort))
+		localAddr = joinHostPort(spec.destAddr, spec.destPort)
 	}
 
-	listeners := listenOnRemoteTCP(gateway, client, f)
+	listeners := listenOnRemoteTCP(gateway, client, spec)
 	for _, listener := range listeners {
 		go func(listener net.Listener) {
 			defer func() { _ = listener.Close() }()
@@ -316,15 +334,15 @@ func remoteForwardTCP(client SshClient, f *forwardCfg, gateway bool, timeout tim
 				remote, err := listener.Accept()
 				if err != nil {
 					if tsshd.IsClosedError(err) {
-						debug("remote forwarding [%v] closed: %v", f, err)
+						debug("%s closed: %v", spec, err)
 						break
 					}
-					warning("remote forwarding [%v] accept failed: %v", f, err)
+					warning("%s accept failed: %v", spec, err)
 					break
 				}
 				local, err := net.DialTimeout(localNet, localAddr, timeout)
 				if err != nil {
-					warning("remote forwarding [%v] dial [%s] [%s] failed: %v", f, localNet, localAddr, err)
+					warning("%s dial [%s] [%s] failed: %v", spec, localNet, localAddr, err)
 					_ = remote.Close()
 					continue
 				}

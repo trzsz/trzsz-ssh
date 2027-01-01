@@ -25,6 +25,7 @@ SOFTWARE.
 package tssh
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -36,6 +37,7 @@ import (
 	"time"
 	"unsafe"
 
+	"golang.org/x/crypto/ssh"
 	"golang.org/x/sys/windows"
 	"golang.org/x/term"
 )
@@ -223,22 +225,11 @@ func resetStdin(s *stdinState) {
 	}
 }
 
-func getTerminalSize() (int, int, error) {
-	handle, err := syscall.GetStdHandle(syscall.STD_OUTPUT_HANDLE)
-	if err != nil {
-		if sttyExecutable() {
-			return sttySize()
-		}
-		return 0, 0, err
+func getTerminalSizeFallback() (int, int, error) {
+	if sttyExecutable() {
+		return sttySize()
 	}
-	var info windows.ConsoleScreenBufferInfo
-	if err := windows.GetConsoleScreenBufferInfo(windows.Handle(handle), &info); err != nil {
-		if sttyExecutable() {
-			return sttySize()
-		}
-		return 0, 0, err
-	}
-	return int(info.Window.Right-info.Window.Left) + 1, int(info.Window.Bottom-info.Window.Top) + 1, nil
+	return 0, 0, errors.New("no terminal screen buffer available")
 }
 
 func onTerminalResize(setTerminalSize func(int, int)) {
@@ -350,20 +341,20 @@ func splitCommandLine(command string) ([]string, error) {
 	return windows.DecomposeCommandLine(command)
 }
 
-func suspendProcess() {
+func suspendProcess(int) {
 }
 
-type terminalController struct {
+type foregroundRawController struct {
 	state     *stdinState
 	closeOnce sync.Once
 }
 
-func newTerminalController(raw bool) (*terminalController, error) {
+func newForegroundRawController(raw bool) (*foregroundRawController, error) {
 	if !isTerminal {
 		return nil, nil
 	}
 
-	t := &terminalController{}
+	t := &foregroundRawController{}
 
 	if raw {
 		state, err := makeStdinRaw()
@@ -376,10 +367,10 @@ func newTerminalController(raw bool) (*terminalController, error) {
 	return t, nil
 }
 
-func (*terminalController) setOnForeground(func()) {
+func (*foregroundRawController) setOnForeground(func()) {
 }
 
-func (t *terminalController) Close() {
+func (t *foregroundRawController) Close() {
 	if t == nil {
 		return
 	}
@@ -392,7 +383,7 @@ func (t *terminalController) Close() {
 	})
 }
 
-func (*terminalController) waitUntilForeground() (bool, error) {
+func (*foregroundRawController) waitUntilFgReady() (bool, error) {
 	return false, nil
 }
 
@@ -402,4 +393,8 @@ func isBackgroundReadError(error) bool {
 
 func waitUntilForeground() error {
 	return nil
+}
+
+func getTerminalModes(fd uintptr) (ssh.TerminalModes, error) {
+	return ssh.TerminalModes{}, nil
 }
